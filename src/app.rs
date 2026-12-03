@@ -230,6 +230,37 @@ struct ArmedCross {
     path: String,
 }
 
+/// The agent picker's state while `Mode::AgentPick` is open: the agents a send could go to, and
+/// what the chosen one receives. The rows freeze at open, like the base picker's; the highlight
+/// is the reviewer's own place state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentPicker {
+    /// The agents, as listed when it opened: the one in this worktree's own tab first.
+    pub rows: Vec<crate::agent::Choice>,
+    /// The highlighted row, an index into `rows`.
+    pub cursor: usize,
+    /// What the chosen agent receives.
+    pub send: AgentSend,
+}
+
+impl AgentPicker {
+    /// The highlighted agent, if any.
+    #[must_use]
+    pub fn picked(&self) -> Option<&crate::agent::Choice> {
+        self.rows.get(self.cursor)
+    }
+}
+
+/// What a picker's chosen agent receives: `send`'s whole set of comments, or `send-path`'s one
+/// path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentSend {
+    /// Every written comment, consumed on success.
+    Comments,
+    /// One file path; the comments stay put, like `send-path` itself.
+    Path(String),
+}
+
 /// The base picker's state while it is open. The rows freeze
 /// at open; the filter and highlight are the reviewer's own place state.
 #[derive(Clone, Debug)]
@@ -431,6 +462,9 @@ pub enum Mode {
     /// The search screen, replacing the body from any tab. Its state
     /// lives in [`App::search`].
     Search,
+    /// Choosing which agent `send`/`send-path` goes to, when several live ones work in this
+    /// worktree. Its state lives in [`App::agent_picker`].
+    AgentPick,
     /// The in-file find band over the read pane. Its state lives in
     /// [`App::find`].
     Find,
@@ -449,7 +483,12 @@ impl Mode {
     pub fn is_modal(&self) -> bool {
         matches!(
             self,
-            Mode::Composing { .. } | Mode::List | Mode::BasePick | Mode::CommitPick | Mode::Editing
+            Mode::Composing { .. }
+                | Mode::List
+                | Mode::BasePick
+                | Mode::CommitPick
+                | Mode::AgentPick
+                | Mode::Editing
         )
     }
 }
@@ -670,6 +709,8 @@ pub enum FooterAction {
     MoveBaseRow,
     /// Open the commit picker.
     CommitPick,
+    /// The agent picker's own bar: send to the highlighted agent, `esc`, and the move pair.
+    SendToAgent,
     /// The commit picker's own bar: pick the run, move the highlight, set the anchor, and
     /// `esc`.
     PickCommitRun,
@@ -890,6 +931,8 @@ pub struct App {
     pub list_cursor: usize,
     /// The base picker's rows, filter, and highlight while `Mode::BasePick` is open
     pub base_picker: Option<BasePicker>,
+    /// The agent picker's rows, highlight, and pending send while `Mode::AgentPick` is open
+    pub agent_picker: Option<AgentPicker>,
     pub mode: Mode,
     pub input: String,
     /// The comment editor's caret: a char index into `input` (`0..=chars().count()`).
@@ -1084,6 +1127,7 @@ impl App {
             store: CommentStore::new(),
             list_cursor: 0,
             base_picker: None,
+            agent_picker: None,
             mode: Mode::Normal,
             input: String::new(),
             caret: 0,
@@ -1192,10 +1236,12 @@ impl App {
         // (`lib.rs::reconcile_plugin_config`); this cancel is the backstop for every other
         // caller, so the blocked pane never holds a live gesture (CFG-BLOCKED-INERT).
         self.cancel_gesture();
-        // The search overlay and the find band close when the config view takes over;
-        // recovery restores the tab beneath them. The query is not restored.
+        // The search overlay, the find band, and the agent picker close when the config view takes
+        // over; recovery restores the tab beneath them. The query is not restored, and neither is
+        // the picker's frozen agent list: the send is pressed again.
         self.close_search();
         self.close_find();
+        self.close_agent_picker();
         self.config = PluginConfigState::Blocked { error };
         self.pr_pending = None;
     }
@@ -1249,7 +1295,7 @@ impl App {
             // `set_config_error` closes the search overlay, the find band, and the agent picker
             // before the mode is stored, so none reaches recovery; the search query is not
             // restored and the picker's frozen rows are not either.
-            Mode::Normal | Mode::Search | Mode::Find => {}
+            Mode::Normal | Mode::Search | Mode::Find | Mode::AgentPick => {}
             Mode::List
             | Mode::Composing { .. }
             | Mode::BasePick
@@ -4157,7 +4203,7 @@ impl App {
                 .as_mut()
                 .and_then(|s| s.find.as_mut())
                 .map(|f| (&mut f.query, &mut f.caret)),
-            Mode::Normal | Mode::List | Mode::CommitPick => None,
+            Mode::Normal | Mode::List | Mode::CommitPick | Mode::AgentPick => None,
         }
     }
 
@@ -4529,6 +4575,7 @@ impl App {
             | Mode::List
             | Mode::BasePick
             | Mode::CommitPick
+            | Mode::AgentPick
             | Mode::Search
             | Mode::Find
             | Mode::Editing => None,
@@ -5114,6 +5161,9 @@ impl App {
             Mode::BasePick => {
                 return vec![(A::PickBaseRow, Primary), (A::ClosePicker, Do), (A::MoveBaseRow, Do)];
             }
+            Mode::AgentPick => {
+                return vec![(A::SendToAgent, Primary), (A::ClosePicker, Do), (A::MoveRow, Do)];
+            }
             Mode::CommitPick => {
                 // An empty universe has nothing to open or move to, so only the exit is
                 // offered.
@@ -5470,8 +5520,8 @@ impl App {
 impl App {
     /// `copy-path`: the highlighted search result's path, or the file under the navigator
     /// cursor, goes to the clipboard as plain text - a mention an agent can open itself,
-    /// never the file's content. Silent with no file to name, so a stray press off a file row
-    /// or a dir row does nothing.
+    /// never the file's content. The full path, so it names the file from any directory.
+    /// Silent with no file to name, so a stray press off a file row or a dir row does nothing.
     pub fn copy_file_path(&mut self) {
         use crate::export::{Clipboard, ExportTarget};
         let Some(path) = self.file_path_target() else { return };
@@ -5490,8 +5540,15 @@ impl App {
     /// Silent with no file to name, like `copy-path`.
     pub fn send_file_path(&mut self, target: &dyn ExportTarget) {
         let Some(path) = self.file_path_target() else { return };
+        self.send_path_to(target, &path);
+    }
+
+    /// Put `path` on `target` and name it in the status line. The picker's `send-path` hands
+    /// back the path it captured when it opened, so a delayed send cannot pick up a moved
+    /// cursor.
+    pub fn send_path_to(&mut self, target: &dyn ExportTarget, path: &str) {
         logln!("send-path -> {} :: {path}", target.label());
-        self.status = match target.export(&path) {
+        self.status = match target.export(path) {
             Ok(()) => format!("sent {path}"),
             Err(e) => {
                 logln!("send-path ERR: {e:#}");
@@ -5502,18 +5559,22 @@ impl App {
 
     /// The path `copy-path` and `send-path` act on, or `None` where the cursor names no file:
     /// the search screen's highlighted pick, else a file row (not a directory) in the navigator
-    /// tree. Pure and total, like `edit_target`, so the footer and the press cannot disagree.
-    fn file_path_target(&self) -> Option<String> {
-        if self.mode == Mode::Search {
-            return match self.search.as_ref()?.picked()? {
-                PickedResult::File(f) => Some(f.path.clone()),
-                PickedResult::Code(c) => Some(c.path.clone()),
-            };
-        }
-        if self.tab.is_file_tab() && self.mode == Mode::Normal && self.focus == Focus::Files {
-            return self.current_entry().map(|e| e.path.clone());
-        }
-        None
+    /// tree. Absolute, so the mention names the file from anywhere (the `Scm` menu's `copy path`
+    /// is absolute too). Pure and total, like `edit_target`, so the footer and the press cannot
+    /// disagree.
+    pub fn file_path_target(&self) -> Option<String> {
+        let path = if self.mode == Mode::Search {
+            match self.search.as_ref()?.picked()? {
+                PickedResult::File(f) => &f.path,
+                PickedResult::Code(c) => &c.path,
+            }
+        } else if self.tab.is_file_tab() && self.mode == Mode::Normal && self.focus == Focus::Files
+        {
+            &self.current_entry()?.path
+        } else {
+            return None;
+        };
+        Some(self.repo.join(path).display().to_string())
     }
 
     /// Whether the base picker can open here: a file tab and no `--base` flag, whatever the
@@ -5636,6 +5697,46 @@ impl App {
         self.rebase_changes()?;
         self.reveal_files = true;
         Ok(())
+    }
+
+    // --- the agent picker: who a send goes to ---------------------------------------------
+
+    /// Open the agent picker: several live agents work in this worktree, so the reviewer names
+    /// the recipient instead of the auto-pick refusing by name. Rows are frozen as listed.
+    pub fn open_agent_picker(&mut self, send: AgentSend, rows: Vec<crate::agent::Choice>) {
+        if rows.is_empty() {
+            return;
+        }
+        self.agent_picker = Some(AgentPicker { rows, cursor: 0, send });
+        self.mode = Mode::AgentPick;
+    }
+
+    pub fn close_agent_picker(&mut self) {
+        self.agent_picker = None;
+        if self.mode == Mode::AgentPick {
+            self.mode = Mode::Normal;
+        }
+    }
+
+    pub fn agent_picker_move(&mut self, delta: isize) {
+        let Some(picker) = self.agent_picker.as_mut() else { return };
+        picker.cursor = step(picker.cursor, delta, picker.rows.len());
+    }
+
+    pub fn agent_picker_goto(&mut self, row: usize) {
+        let Some(picker) = self.agent_picker.as_mut() else { return };
+        if row < picker.rows.len() {
+            picker.cursor = row;
+        }
+    }
+
+    /// Close the picker and hand back the agent the reviewer named, with what it should
+    /// receive. `None` when nothing is highlighted, which the picker never opens on.
+    pub fn agent_picker_take(&mut self) -> Option<(AgentSend, crate::agent::Choice)> {
+        let picker = self.agent_picker.take()?;
+        self.mode = Mode::Normal;
+        let choice = picker.rows.get(picker.cursor).cloned()?;
+        Some((picker.send, choice))
     }
 
     /// Open the commit picker over the body: the universe

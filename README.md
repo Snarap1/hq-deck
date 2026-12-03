@@ -83,7 +83,7 @@ Run hq-deck in a terminal split next to your agent:
 5. **Comment.** `c`, type, `Enter`.
 6. **Send.** `s` types every comment into the agent.
    Under `hc` that is `hc send`, which submits; in a herdr pane the text is pasted without Enter and the agent is focused, so you submit it.
-   The agent is the one working in this worktree; with several, the one in hq-deck's own tab.
+   The agent is the one working in this worktree; with several, a picker asks which one (`alt+s` asks the same way), and a single one in hq-deck's own tab is the default.
    A blocked agent is never typed into. `y` copies them to the clipboard instead.
 7. **Keep it.** `x` flips **Changes** into SCM mode: `Enter` stages the file under the cursor, `c` focuses the commit box (on an empty box it also asks ✧ for a message), `Enter` commits.
    `x` again goes back to the file tree.
@@ -112,7 +112,7 @@ The keys below are defaults. You can rebind every action, even to several keys a
 | `Tab` | Switch focus |
 | `→` `←` | Expand / collapse, or scroll sideways |
 | `/` | Search files and code |
-| `Alt+Y` | Copy the file's path (a file row in the navigator, or a search result) |
+| `Alt+Y` | Copy the file's full path (a file row in the navigator, or a search result) |
 | `Alt+S` | Send that path to the agent |
 | `Ctrl+F` | Find in file |
 | `w` | Toggle line wrap |

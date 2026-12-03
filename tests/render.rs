@@ -3929,3 +3929,23 @@ fn the_changes_navigator_names_the_scm_toggle_both_ways() {
     app.set_tab(Tab::AllFiles).unwrap();
     assert!(!render(&app).contains("x scm"), "only Changes has SCM mode");
 }
+
+#[test]
+fn the_agent_picker_names_each_agent_with_its_place_and_a_blocked_warning() {
+    let mut app = edited_app();
+    let choice = |label: &str, address: &str, place: &str, status: &str| hq_deck::agent::Choice {
+        address: address.into(),
+        label: label.into(),
+        place: Some(place.into()),
+        status: Some(status.into()),
+    };
+    app.open_agent_picker(
+        hq_deck::app::AgentSend::Comments,
+        vec![choice("claude", "t1", "app / 1", "idle"), choice("rv", "t2", "app / 2", "blocked")],
+    );
+    let out = render(&app);
+    assert!(out.contains("send to · 2 agents"), "the title names what a choice does: {out}");
+    assert!(out.contains("claude"), "each agent is named");
+    assert!(out.contains("app / 1"), "and placed, so two same-named agents read apart");
+    assert!(out.contains("blocked"), "a send this agent would refuse says so before the pick");
+}

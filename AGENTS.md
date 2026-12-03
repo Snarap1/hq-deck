@@ -84,7 +84,8 @@ World results land through `land_world_completion`: input-tagged, latest-wins, r
   Tabs: `Changes`/`AllFiles`/`Pr`/`GitOps`; `Changes` has a second navigator face, SCM mode (`scm_open` holds the scope it left, `scm_active()` is the one test).
   Scopes: `Uncommitted`/`Branch`/`LastTurn`/`Commits`.
   `Focus` is files vs diff pane.
-  `Mode` is `Normal`, the `Composing`/`List`/`BasePick`/`CommitPick` overlays, the `Editing` built-in editor over the read pane, the `Find` band, and the body-replacing `Search` screen.
+  `Mode` is `Normal`, the `Composing`/`List`/`BasePick`/`CommitPick`/`AgentPick` overlays, the `Editing` built-in editor over the read pane, the `Find` band, and the body-replacing `Search` screen.
+  `AgentPick` (`agent_picker`) holds the agents a `send` could go to, so the reviewer names the recipient instead of the send refusing by name.
   The SCM-mode and `GitOps` overlays are deliberately not `Mode` variants; they are fields on their tab's panel.
   `reconcile_world()` is the one place a world snapshot touches place state.
   `reload()` is the synchronous build+reconcile pair used at startup, first tab visits, and scope switches.
@@ -149,7 +150,7 @@ World results land through `land_world_completion`: input-tagged, latest-wins, r
 - `src/agent.rs` - the `send` target over herdr-core or the older herdr.
   `Host` chooses per send: `$HC_TERMINAL_ID` means `hc`, else `$HERDR_PANE_ID` means herdr, else `hc`.
   It picks the agent from `hc ls --json` or `herdr agent list`: live, local (no `machine/` prefix), reporting status (OSC 7501, hc's only notion of an agent; herdr's list holds only agents), not hq-deck's own terminal, with `cwd` at or under the worktree.
-  Several candidates narrow to the one in hq-deck's own `where` tab; still several is refused by name.
+  `Agent::choices` lists every candidate for the picker, hq-deck's own tab first; a chosen agent is pinned by address (`Agent::pinned`), so a second agent opening later cannot redirect that send.
   It types with `hc send` without `--force`, which submits and refuses a blocked agent.
   Under herdr it checks for `blocked` itself, pastes with `pane send-text` (no Enter), and focuses the agent; hc has no paste without Enter.
   The pick is recomputed per send, never cached.

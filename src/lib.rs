@@ -63,7 +63,8 @@ use ratatui::layout::Rect;
 
 use std::process::Stdio;
 
-use crate::app::{App, Focus, Mode};
+use crate::agent::Agent;
+use crate::app::{AgentSend, App, Focus, Mode};
 use crate::config::{Config, PluginConfig};
 use crate::export::Clipboard;
 use crate::keymap::Keymap;
@@ -1801,6 +1802,56 @@ fn path_action(keymap: &Keymap, c: char) -> Option<crate::keymap::Action> {
         .filter(|a| matches!(a, crate::keymap::Action::CopyPath | crate::keymap::Action::SendPath))
 }
 
+/// The agent a send should go to, or `None` while the reviewer picks one. Several live agents
+/// working in this worktree are a choice, never a refusal: `App::open_agent_picker` lists them,
+/// and a single agent (or a listing that failed, whose own send then reports why) goes straight
+/// through. The list is read once, and the one candidate is pinned, so an agent opening a moment
+/// later cannot redirect the send.
+fn agent_for_send(app: &mut App, send: AgentSend) -> Option<Agent> {
+    // An empty comment set has nothing to list agents for: the send says so itself.
+    let listable = !matches!(&send, AgentSend::Comments) || !app.store.is_empty();
+    let agent = Agent::from_env(&app.repo);
+    let choices = if listable { agent.choices().ok() } else { None };
+    match choices {
+        Some(choices) if choices.len() > 1 => {
+            app.open_agent_picker(send, choices);
+            None
+        }
+        Some(choices) => Some(agent.pinned(choices.into_iter().next())),
+        None => Some(agent),
+    }
+}
+
+/// `send`: every written comment to the agent, consuming them only on success.
+fn send_comments(app: &mut App) {
+    if let Some(agent) = agent_for_send(app, AgentSend::Comments) {
+        app.export(&agent);
+    }
+}
+
+/// `send-path`: the same full path `copy-path` copies, to the agent. The comments stay put.
+fn send_path(app: &mut App) {
+    let Some(path) = app.file_path_target() else { return };
+    let agent = agent_for_send(app, AgentSend::Path(path.clone()));
+    if let Some(agent) = agent {
+        app.send_path_to(&agent, &path);
+    }
+}
+
+/// Take the picker's choice: the agent the reviewer named is the one that receives, whatever
+/// else is open by now. The send's own status line lands on the ordinary view behind the
+/// closed picker, and a failed send leaves the comments in place.
+fn agent_picker_confirm(app: &mut App) {
+    let Some((send, choice)) = app.agent_picker_take() else { return };
+    let agent = Agent::from_env(&app.repo).pinned(Some(choice));
+    match send {
+        AgentSend::Comments => {
+            app.export(&agent);
+        }
+        AgentSend::Path(path) => app.send_path_to(&agent, &path),
+    }
+}
+
 /// Map one key press onto `App` through `keymap` — the keymap of the frame on screen, so a
 /// stale hint never dispatches a different action than it advertised.
 /// Public for the dispatch tests; the event loop is the runtime caller.
@@ -1863,9 +1914,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent, area: Rect, keymap: &Keymap) -> 
             // The path actions are `alt` chords, not bare letters: every bare letter here is
             // query text. They resolve through the keymap, so a rebinding holds here too.
             Char(c) if alt && path_action(keymap, c) == Some(K::CopyPath) => app.copy_file_path(),
-            Char(c) if alt && path_action(keymap, c) == Some(K::SendPath) => {
-                app.send_file_path(&crate::agent::Agent::from_env(&app.repo));
-            }
+            Char(c) if alt && path_action(keymap, c) == Some(K::SendPath) => send_path(app),
             code => apply_text_edit(app, code, ctrl, alt, word),
         }
         return Ok(());
@@ -1912,10 +1961,21 @@ pub fn handle_key(app: &mut App, key: KeyEvent, area: Rect, keymap: &Keymap) -> 
     }
 
     // The agent picker is strictly modal: `enter` sends, `esc` cancels, the movement bindings
-    // and the literal digits move the highlight, and every other key is inert. `q` must not
-    // quit here and `y` must not copy, or a habitual keystroke destroys or consumes the whole
-    // review while the picker is up. It is checked before the tab handlers,
-    // like every other modal, so no tab can ever eat the modal's keys.
+    // move the highlight, and every other key is inert. `q` must not quit here and `y` must not
+    // copy, or a habitual keystroke would end the review while the picker is up. It is checked
+    // before the tab handlers, like every other modal, so no tab can ever eat the modal's keys.
+    if app.mode == Mode::AgentPick {
+        match (action, key.code) {
+            (_, Esc) => app.close_agent_picker(),
+            (_, Enter) => agent_picker_confirm(app),
+            (Some(K::Down), _) => app.agent_picker_move(1),
+            (Some(K::Up), _) => app.agent_picker_move(-1),
+            (Some(K::PageDown), _) => app.agent_picker_move(PAGE),
+            (Some(K::PageUp), _) => app.agent_picker_move(-PAGE),
+            _ => {}
+        }
+        return Ok(());
+    }
 
     // The base picker: every printable narrows the filter — the bound shortcuts included, so
     // a branch named `qa` is typable — and the filter edits with the comment editor's
@@ -2189,12 +2249,8 @@ pub fn handle_key(app: &mut App, key: KeyEvent, area: Rect, keymap: &Keymap) -> 
             K::Edit => app.start_edit(),
             K::Delete if app.focus == Focus::Diff => app.delete_comment(),
             K::CopyPath => app.copy_file_path(),
-            K::SendPath => {
-                app.send_file_path(&crate::agent::Agent::from_env(&app.repo));
-            }
-            K::Send => {
-                app.export(&crate::agent::Agent::from_env(&app.repo));
-            }
+            K::SendPath => send_path(app),
+            K::Send => send_comments(app),
             K::Copy => {
                 app.export(&Clipboard);
             }
@@ -2783,6 +2839,15 @@ pub fn handle_mouse(
             // A click moves the highlight; a click on the already-highlighted row sends. The
             // highlight is armed when the picker opens, so a first click on the armed row
             // sends straight away. Every other gesture is inert.
+            MouseEventKind::Down(MouseButton::Left) if app.mode == Mode::AgentPick => {
+                match ui::hit_agent_picker_row(area, app, m.column, m.row) {
+                    Some(i) if app.agent_picker.as_ref().is_some_and(|p| p.cursor == i) => {
+                        agent_picker_confirm(app);
+                    }
+                    Some(i) => app.agent_picker_goto(i),
+                    None => {}
+                }
+            }
             MouseEventKind::Down(MouseButton::Left) if app.mode == Mode::BasePick => {
                 match ui::hit_base_picker_row(area, app, m.column, m.row) {
                     Some(i) if app.base_picker.as_ref().is_some_and(|bp| bp.cursor == i) => {

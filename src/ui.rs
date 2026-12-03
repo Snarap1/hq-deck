@@ -106,6 +106,7 @@ pub fn render(frame: &mut Frame, app: &App) {
         Mode::List => Some(render_comments_list),
         Mode::BasePick => Some(render_base_picker),
         Mode::CommitPick => Some(render_commit_picker),
+        Mode::AgentPick => Some(render_agent_picker),
         Mode::Normal | Mode::Composing { .. } | Mode::Search | Mode::Find | Mode::Editing => None,
     };
     if let Some(render_popup) = popup {
@@ -3397,6 +3398,7 @@ fn action_key_label(app: &App, action: FooterAction) -> (String, String) {
         // read off the keymap like every other hint.
         A::BasePick => (hint(K::BasePick), "base"),
         A::CommitPick => (hint(K::CommitPick), "commits"),
+        A::SendToAgent => ("enter".into(), "send"),
         A::PickCommitRun => {
             let n = app.commit_picker.as_ref().map_or(0, crate::app::CommitPicker::run_len);
             return ("enter".into(), if n > 1 { format!("open {n}") } else { "open".into() });
@@ -4011,6 +4013,105 @@ pub fn hit_base_picker_row(area: Rect, app: &App, col: u16, row: u16) -> Option<
     let inner = picker_inner(base_picker_popup(area, app));
     let first = base_picker_scroll(bp, inner.height.saturating_sub(1) as usize);
     menu_hit(inner, 1, first, bp.visible().len(), col, row)
+}
+
+// --- Agent picker ---------------------------------------------
+
+/// The picker's title names what a choice does, so the box never needs a second line of prose.
+fn agent_picker_title(picker: &crate::app::AgentPicker) -> String {
+    let n = picker.rows.len();
+    let noun = if n == 1 { "agent" } else { "agents" };
+    format!("send to · {n} {noun}")
+}
+
+/// An agent row's trailing facts: whether its last report says a send would be refused, and the
+/// place that tells two same-named agents apart.
+fn agent_trail(choice: &crate::agent::Choice) -> (bool, Option<&str>) {
+    (
+        choice.status.as_deref() == Some("blocked"),
+        choice.place.as_deref().filter(|place| !place.is_empty()),
+    )
+}
+
+/// The gap plus the trail's own width, zero when the row has neither fact.
+fn agent_trail_width(choice: &crate::agent::Choice) -> usize {
+    let (blocked, place) = agent_trail(choice);
+    let note = if blocked { "blocked".len() } else { 0 };
+    let place_w = place.map_or(0, str::width);
+    match note + place_w {
+        0 => 0,
+        inner => 2 + inner + usize::from(blocked && place.is_some()),
+    }
+}
+
+/// Content width of one agent row: lead, name, and the right-aligned trail.
+fn agent_row_width(choice: &crate::agent::Choice) -> usize {
+    3 + choice.label.width() + agent_trail_width(choice)
+}
+
+/// Sized to its rows, without a filter line: the agents listed are the agents there are (a new
+/// one is a new `send`, not a new row under the cursor).
+fn agent_picker_popup(area: Rect, app: &App) -> Rect {
+    let Some(picker) = &app.agent_picker else { return Rect::default() };
+    let widest = picker.rows.iter().map(agent_row_width).max().unwrap_or(0);
+    menu_popup(area, app, widest, &agent_picker_title(picker), picker.rows.len() + 2)
+}
+
+fn render_agent_picker(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(picker) = &app.agent_picker else { return };
+    let p = app.palette();
+    let popup = agent_picker_popup(area, app);
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(p.purple))
+        .title(framed_title(&agent_picker_title(picker)));
+    frame.render_widget(block, popup);
+    let inner = picker_inner(popup);
+    if inner.height == 0 {
+        return;
+    }
+    let width = inner.width as usize;
+    let rows = inner.height as usize;
+    let first = menu_scroll(picker.cursor, picker.rows.len(), rows);
+    let items: Vec<ListItem> = picker
+        .rows
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(rows)
+        .map(|(vi, choice)| {
+            // The name is the only part at full brightness, like the base picker's rows; the
+            // place is dim, and a `blocked` agent says so warm before the reviewer picks it.
+            let (blocked, place) = agent_trail(choice);
+            let trail_w = agent_trail_width(choice);
+            let pad = width.saturating_sub(3 + choice.label.width() + trail_w);
+            let mut spans =
+                vec![Span::raw("   "), Span::styled(choice.label.clone(), text_style(p))];
+            if trail_w > 0 {
+                spans.push(Span::raw(" ".repeat(pad + 2)));
+            }
+            if blocked {
+                spans.push(Span::styled("blocked", Style::default().fg(p.orange)));
+                if place.is_some() {
+                    spans.push(Span::raw(" "));
+                }
+            }
+            if let Some(place) = place {
+                spans.push(Span::styled(place.to_string(), Style::default().fg(p.dim2)));
+            }
+            selectable_row(p, spans, width, (vi == picker.cursor).then_some(p.surface2))
+        })
+        .collect();
+    frame.render_widget(List::new(items), inner);
+}
+
+/// The agent row under the pointer, the whole inner box being the list.
+pub fn hit_agent_picker_row(area: Rect, app: &App, col: u16, row: u16) -> Option<usize> {
+    let picker = app.agent_picker.as_ref()?;
+    let inner = picker_inner(agent_picker_popup(area, app));
+    let first = menu_scroll(picker.cursor, picker.rows.len(), inner.height as usize);
+    menu_hit(inner, 0, first, picker.rows.len(), col, row)
 }
 
 // --- Commit picker -------------------------------------------

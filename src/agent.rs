@@ -5,7 +5,9 @@
 //! directory is this worktree or inside it. `hc send` pastes the text and presses Enter; it
 //! refuses a blocked agent, so a send never answers someone's permission dialog. herdr has no
 //! such refusal, so the status is checked here, and the text is pasted without Enter and the
-//! agent focused for the reviewer to submit. The parses and the pick are pure; `Agent` runs the
+//! agent focused for the reviewer to submit. Several agents in the worktree are not a refusal:
+//! [`Agent::choices`] lists them, the picker lets the reviewer name one, and
+//! [`Agent::pinned`] sends to it by address. The parses and the pick are pure; `Agent` runs the
 //! subprocesses.
 
 use std::path::{Path, PathBuf};
@@ -115,6 +117,40 @@ impl Terminal {
     }
 }
 
+/// One agent a send can go to, as the picker lists it: the address that receives, the name the
+/// status line uses, the place that tells two same-named agents apart, and the last reported
+/// status (`blocked` refuses the send up front).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Choice {
+    pub address: String,
+    pub label: String,
+    /// The viewer place, `workspace / tab`.
+    pub place: Option<String>,
+    pub status: Option<String>,
+}
+
+impl Choice {
+    fn of(terminal: &Terminal) -> Self {
+        Self {
+            address: terminal.address.clone(),
+            label: terminal.label().to_string(),
+            place: terminal.place.clone(),
+            status: terminal.status.clone(),
+        }
+    }
+}
+
+/// The agents a send could go to here, for the picker: the one in hq-deck's own tab first,
+/// since that is the one the auto-pick would have taken, then by name. Two agents in the
+/// worktree is no longer a refusal: the reviewer names the recipient.
+pub fn choice_rows(terminals: &[Terminal], repo: &Path, own: Option<&str>) -> Vec<Choice> {
+    let place = own_place(terminals, own);
+    let mut choices: Vec<Choice> =
+        live_candidates(terminals, repo, own).into_iter().map(Choice::of).collect();
+    choices.sort_by_key(|c| (place.is_none() || c.place.as_deref() != place, c.label.clone()));
+    choices
+}
+
 /// Why no single agent was picked.
 #[derive(Debug, PartialEq, Eq)]
 pub enum PickError {
@@ -122,33 +158,44 @@ pub enum PickError {
     Ambiguous(Vec<String>),
 }
 
-/// The agent for `repo`: live, local (a `machine/t7` address is another machine's path space),
-/// reporting status, not `own` (the terminal hq-deck itself runs in), and working at or under
-/// `repo`. Several of them narrow to the ones in hq-deck's own tab; still several is ambiguous.
-pub fn pick<'a>(
+/// The terminals a send could target: live, local (a `machine/t7` address is another machine's
+/// path space), reporting status (which is what makes it an agent at all), not `own` (the
+/// terminal hq-deck itself runs in), and working at or under `repo`.
+fn live_candidates<'a>(
     terminals: &'a [Terminal],
     repo: &Path,
     own: Option<&str>,
-) -> Result<&'a Terminal, PickError> {
-    let candidates: Vec<&Terminal> = terminals
+) -> Vec<&'a Terminal> {
+    terminals
         .iter()
         .filter(|t| t.state.as_deref().is_none_or(|s| s == "live"))
         .filter(|t| !t.address.contains('/'))
         .filter(|t| t.status.is_some())
         .filter(|t| Some(t.address.as_str()) != own)
         .filter(|t| t.cwd.as_deref().is_some_and(|cwd| cwd.starts_with(repo)))
-        .collect();
+        .collect()
+}
+
+/// The place hq-deck's own terminal sits in: the tab several candidates narrow to.
+fn own_place<'a>(terminals: &'a [Terminal], own: Option<&str>) -> Option<&'a str> {
+    own.and_then(|own| terminals.iter().find(|t| t.address == own)).and_then(|t| t.place.as_deref())
+}
+
+/// The agent for `repo`, from the candidates above. Several of them narrow to the ones in
+/// hq-deck's own tab; still several is ambiguous, which `Agent::choices` turns into the picker.
+pub fn pick<'a>(
+    terminals: &'a [Terminal],
+    repo: &Path,
+    own: Option<&str>,
+) -> Result<&'a Terminal, PickError> {
+    let candidates = live_candidates(terminals, repo, own);
     match candidates.as_slice() {
         [] => Err(PickError::None),
         [one] => Ok(one),
         many => {
-            let own_place = own
-                .and_then(|own| terminals.iter().find(|t| t.address == own))
-                .and_then(|t| t.place.as_deref());
-            let here: Vec<&&Terminal> = many
-                .iter()
-                .filter(|t| own_place.is_some() && t.place.as_deref() == own_place)
-                .collect();
+            let place = own_place(terminals, own);
+            let here: Vec<&&Terminal> =
+                many.iter().filter(|t| place.is_some() && t.place.as_deref() == place).collect();
             if let [one] = here.as_slice() {
                 return Ok(one);
             }
@@ -248,12 +295,21 @@ impl Host {
 pub struct Agent {
     pub repo: PathBuf,
     pub host: Host,
+    /// The agent a picker chose: sent to by address, never re-picked. `None` resolves the
+    /// worktree's one agent on every send.
+    pub target: Option<Choice>,
 }
 
 impl Agent {
     pub fn from_env(repo: &Path) -> Self {
         let repo = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
-        Self { repo, host: Host::from_env() }
+        Self { repo, host: Host::from_env(), target: None }
+    }
+
+    /// The same send, aimed at a choice from [`Agent::choices`] rather than the auto-pick.
+    #[must_use]
+    pub fn pinned(self, choice: Option<Choice>) -> Self {
+        Self { target: choice, ..self }
     }
 
     fn hc() -> std::process::Command {
@@ -264,104 +320,138 @@ impl Agent {
         crate::proc::command(std::env::var("HERDR_BIN_PATH").unwrap_or_else(|_| "herdr".into()))
     }
 
-    fn send_to(&self, text: &str) -> Result<String, SendError> {
+    /// hq-deck's own terminal, never a target. Under herdr it is the pane hq-deck runs in, which
+    /// `list` adds to the agents it was given.
+    fn own(&self) -> Option<&str> {
         match &self.host {
-            Host::Hc { own } => self.send_through_hc(own.as_deref(), text),
-            Host::Herdr { pane, tab } => self.send_through_herdr(pane, tab.as_deref(), text),
+            Host::Hc { own } => own.as_deref(),
+            Host::Herdr { pane, .. } => Some(pane),
         }
     }
 
-    fn send_through_herdr(
-        &self,
-        pane: &str,
-        tab: Option<&str>,
-        text: &str,
-    ) -> Result<String, SendError> {
-        let failed =
-            |agent: &str, detail: String| SendError::Failed { agent: agent.to_string(), detail };
-        let out = Self::herdr()
-            .args(["agent", "list"])
-            .output()
-            .map_err(|e| failed("herdr", e.to_string()))?;
-        let listing = String::from_utf8_lossy(&out.stdout);
-        let mut terminals = parse_herdr_listing(&listing).map_err(|e| {
-            failed("herdr", format!("{e:#}: {}", String::from_utf8_lossy(&out.stderr).trim()))
-        })?;
-        // herdr lists agents only, and the pick finds hq-deck's own tab through its own row.
-        if !terminals.iter().any(|t| t.address == pane) {
-            terminals.push(Terminal {
-                address: pane.to_string(),
-                cwd: None,
-                state: None,
-                status: None,
-                name: None,
-                place: tab.map(str::to_string),
-            });
+    /// The agents a send could go to here, for the picker.
+    pub fn choices(&self) -> Result<Vec<Choice>, SendError> {
+        let terminals = self.list()?;
+        Ok(choice_rows(&terminals, &self.repo, self.own()))
+    }
+
+    /// The host's terminal listing, with hq-deck's own pane added under herdr (whose list holds
+    /// agents only) and, under `hc`, the live-cwd probe run when no agent reports a directory in
+    /// this worktree.
+    fn list(&self) -> Result<Vec<Terminal>, SendError> {
+        match &self.host {
+            Host::Hc { own } => {
+                if !crate::proc::on_path("hc") {
+                    return Err(SendError::NoHc);
+                }
+                let out = Self::hc()
+                    .args(["ls", "--json"])
+                    .output()
+                    .map_err(|e| SendError::Failed { agent: "hc".into(), detail: e.to_string() })?;
+                let listing = String::from_utf8_lossy(&out.stdout);
+                let mut terminals = parse_listing(&listing).map_err(|e| SendError::Failed {
+                    agent: "hc".into(),
+                    detail: format!("{e:#}: {}", String::from_utf8_lossy(&out.stderr).trim()),
+                })?;
+                // `hc ls` reports the pane's launch directory, so an agent whose shell has not
+                // moved hides behind a stale cwd; when nothing picks, its live program's cwd
+                // decides instead.
+                if live_candidates(&terminals, &self.repo, own.as_deref()).is_empty() {
+                    for address in probe_candidates(&terminals, &self.repo, own.as_deref()) {
+                        let Ok(out) = Self::hc().args(["get", "--json", &address]).output() else {
+                            continue;
+                        };
+                        if let Some(cwd) = foreground_cwd(&String::from_utf8_lossy(&out.stdout))
+                            && let Some(t) = terminals.iter_mut().find(|t| t.address == address)
+                        {
+                            t.cwd = Some(cwd);
+                        }
+                    }
+                }
+                Ok(terminals)
+            }
+            Host::Herdr { pane, tab } => {
+                let failed = |detail: String| SendError::Failed { agent: "herdr".into(), detail };
+                let out = Self::herdr()
+                    .args(["agent", "list"])
+                    .output()
+                    .map_err(|e| failed(e.to_string()))?;
+                let listing = String::from_utf8_lossy(&out.stdout);
+                let mut terminals = parse_herdr_listing(&listing).map_err(|e| {
+                    failed(format!("{e:#}: {}", String::from_utf8_lossy(&out.stderr).trim()))
+                })?;
+                // herdr lists agents only, and the pick finds hq-deck's own tab through its own
+                // row.
+                if !terminals.iter().any(|t| t.address == *pane) {
+                    terminals.push(Terminal {
+                        address: pane.clone(),
+                        cwd: None,
+                        state: None,
+                        status: None,
+                        name: None,
+                        place: tab.clone(),
+                    });
+                }
+                Ok(terminals)
+            }
         }
-        let agent = match pick(&terminals, &self.repo, Some(pane)) {
+    }
+
+    fn send_to(&self, text: &str) -> Result<String, SendError> {
+        // A picker's choice names the recipient outright, so nothing is listed again and an
+        // agent opening in between cannot redirect the send.
+        if let Some(choice) = &self.target {
+            return self.send_choice(choice, text);
+        }
+        let terminals = self.list()?;
+        let agent = match pick(&terminals, &self.repo, self.own()) {
             Ok(agent) => agent,
             Err(PickError::None) => return Err(SendError::NoAgent),
             Err(PickError::Ambiguous(names)) => return Err(SendError::Ambiguous(names)),
         };
-        let label = agent.label().to_string();
-        if agent.status.as_deref() == Some("blocked") {
-            return Err(SendError::Blocked(label));
+        self.send_choice(&Choice::of(agent), text)
+    }
+
+    /// Send `text` to `choice` through the host's CLI, returning the name the status line shows.
+    fn send_choice(&self, choice: &Choice, text: &str) -> Result<String, SendError> {
+        match &self.host {
+            Host::Hc { .. } => Self::send_through_hc(choice, text),
+            Host::Herdr { .. } => Self::send_through_herdr(choice, text),
+        }
+    }
+
+    fn send_through_herdr(choice: &Choice, text: &str) -> Result<String, SendError> {
+        let failed = |detail: String| SendError::Failed { agent: choice.label.clone(), detail };
+        if choice.status.as_deref() == Some("blocked") {
+            return Err(SendError::Blocked(choice.label.clone()));
         }
         let out = Self::herdr()
-            .args(["pane", "send-text", &agent.address, &pasted(text)])
+            .args(["pane", "send-text", &choice.address, &pasted(text)])
             .output()
-            .map_err(|e| failed(&label, e.to_string()))?;
+            .map_err(|e| failed(e.to_string()))?;
         if !out.status.success() {
-            return Err(failed(&label, String::from_utf8_lossy(&out.stderr).trim().to_string()));
+            return Err(failed(String::from_utf8_lossy(&out.stderr).trim().to_string()));
         }
         // The text is delivered: a failed focus must not fail the export, or the comments stay
         // and the next send pastes them twice.
-        let _ = Self::herdr().args(["agent", "focus", &agent.address]).output();
-        Ok(label)
+        let _ = Self::herdr().args(["agent", "focus", &choice.address]).output();
+        Ok(choice.label.clone())
     }
 
-    fn send_through_hc(&self, own: Option<&str>, text: &str) -> Result<String, SendError> {
+    fn send_through_hc(choice: &Choice, text: &str) -> Result<String, SendError> {
         if !crate::proc::on_path("hc") {
             return Err(SendError::NoHc);
         }
+        let failed = |detail: String| SendError::Failed { agent: choice.label.clone(), detail };
         let out = Self::hc()
-            .args(["ls", "--json"])
+            .args(["send", "--json", "--", &choice.address, text])
             .output()
-            .map_err(|e| SendError::Failed { agent: "hc".into(), detail: e.to_string() })?;
-        let listing = String::from_utf8_lossy(&out.stdout);
-        let mut terminals = parse_listing(&listing).map_err(|e| SendError::Failed {
-            agent: "hc".into(),
-            detail: format!("{e:#}: {}", String::from_utf8_lossy(&out.stderr).trim()),
-        })?;
-        // `hc ls` reports the pane's launch directory, so an agent whose shell has not moved
-        // hides behind a stale cwd; when nothing picks, its live program's cwd decides instead.
-        if pick(&terminals, &self.repo, own) == Err(PickError::None) {
-            for address in probe_candidates(&terminals, &self.repo, own) {
-                let Ok(out) = Self::hc().args(["get", "--json", &address]).output() else {
-                    continue;
-                };
-                if let Some(cwd) = foreground_cwd(&String::from_utf8_lossy(&out.stdout))
-                    && let Some(t) = terminals.iter_mut().find(|t| t.address == address)
-                {
-                    t.cwd = Some(cwd);
-                }
-            }
-        }
-        let agent = match pick(&terminals, &self.repo, own) {
-            Ok(agent) => agent,
-            Err(PickError::None) => return Err(SendError::NoAgent),
-            Err(PickError::Ambiguous(names)) => return Err(SendError::Ambiguous(names)),
-        };
-        let label = agent.label().to_string();
-        let out = Self::hc()
-            .args(["send", "--json", "--", &agent.address, text])
-            .output()
-            .map_err(|e| SendError::Failed { agent: label.clone(), detail: e.to_string() })?;
+            .map_err(|e| failed(e.to_string()))?;
         if out.status.success() {
-            return Ok(label);
+            return Ok(choice.label.clone());
         }
         Err(send_refusal(
-            label,
+            choice.label.clone(),
             &String::from_utf8_lossy(&out.stdout),
             &String::from_utf8_lossy(&out.stderr),
         ))
@@ -401,6 +491,8 @@ impl ExportTarget for Agent {
         match err.downcast_ref::<SendError>() {
             Some(SendError::NoHc) => "hc not found - install herdr-core, or y to copy".into(),
             Some(SendError::NoAgent) => "no agent in this worktree - y to copy".into(),
+            // The picker asks which agent, so this only reaches the status line from a send
+            // that bypassed it (a direct `export` in a test, say).
             Some(SendError::Ambiguous(names)) => {
                 format!("several agents here ({}) - move one to this tab", names.join(", "))
             }
@@ -424,8 +516,8 @@ impl ExportTarget for Agent {
 #[cfg(test)]
 mod tests {
     use super::{
-        Host, PickError, SendError, Terminal, error_kind, foreground_cwd, parse_herdr_listing,
-        parse_listing, pasted, pick, probe_candidates, send_refusal,
+        Host, PickError, SendError, Terminal, choice_rows, error_kind, foreground_cwd,
+        parse_herdr_listing, parse_listing, pasted, pick, probe_candidates, send_refusal,
     };
     use std::path::Path;
 
@@ -481,6 +573,30 @@ mod tests {
         assert_eq!(
             pick(&terminals, Path::new("/w/app"), None),
             Err(PickError::Ambiguous(vec!["t1".into(), "t2".into()]))
+        );
+    }
+
+    #[test]
+    fn the_picker_lists_the_worktrees_agents_this_tab_first() {
+        let mut own = agent("t0", "/w/app", "app / 2");
+        own.status = None;
+        let mut else_tab = agent("t3", "/w/app", "other / 1");
+        else_tab.name = Some("zed".into());
+        let mut this_tab = agent("t1", "/w/app", "app / 2");
+        this_tab.name = Some("alpha".into());
+        this_tab.status = Some("blocked".into());
+        let terminals = vec![own, agent("t9", "/w/other", "app / 1"), else_tab, this_tab];
+        let rows = choice_rows(&terminals, Path::new("/w/app"), Some("t0"));
+        assert_eq!(
+            rows.iter().map(|c| (c.label.as_str(), c.place.as_deref())).collect::<Vec<_>>(),
+            vec![("alpha", Some("app / 2")), ("zed", Some("other / 1"))],
+            "the worktree's agents only, hq-deck's own tab first"
+        );
+        assert_eq!(rows[0].address, "t1", "the address is what the picker sends to");
+        assert_eq!(
+            rows[0].status.as_deref(),
+            Some("blocked"),
+            "the picker can warn before the choice is made"
         );
     }
 

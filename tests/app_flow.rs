@@ -4722,7 +4722,7 @@ mod search_overlay {
         );
     }
 
-    /// `send-path` hands the highlighted pick's path, and only the path, to the target.
+    /// `send-path` hands the highlighted pick's full path, and only the path, to the target.
     /// The comments stay put: only `send` consumes them.
     #[test]
     fn send_path_sends_the_picked_result_and_keeps_comments() {
@@ -4738,10 +4738,13 @@ mod search_overlay {
         app.send_file_path(&target);
         assert!(target.captured.borrow().is_empty(), "no pick, no send");
 
+        // The full path, so a mention names the file from any directory: the agent's shell
+        // need not be at the worktree root.
+        let full = repo.path().join("a.rs").display().to_string();
         land_search_completion(&mut app, done(1, results(vec![file_hit("a.rs")], Vec::new())), 1);
         app.send_file_path(&target);
-        assert_eq!(target.last(), "a.rs");
-        assert_eq!(app.status, "sent a.rs");
+        assert_eq!(target.last(), full);
+        assert_eq!(app.status, format!("sent {full}"));
         assert_eq!(app.store.len(), 1, "sending a path keeps the comments");
 
         let failing = super::FakeTarget::failing();
@@ -7260,4 +7263,131 @@ fn a_deleted_or_untracked_scm_row_opens_its_diff_too() {
         "an untracked file is all insertions: {:?}",
         app.visible
     );
+}
+
+/// The agent picker: several live agents in this worktree are a choice, so `send` and
+/// `send-path` ask which one instead of refusing by name.
+mod agent_picker {
+    use super::{common, press};
+    use hq_deck::agent::Choice;
+    use hq_deck::app::{AgentSend, App, Band, FooterAction, Mode};
+    use hq_deck::keymap::Keymap;
+    use hq_deck::{handle_mouse, ui};
+    use ratatui::crossterm::event::{
+        KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
+    use ratatui::layout::Rect;
+
+    fn choice(label: &str, address: &str, place: &str, status: &str) -> Choice {
+        Choice {
+            address: address.into(),
+            label: label.into(),
+            place: Some(place.into()),
+            status: Some(status.into()),
+        }
+    }
+
+    /// An app with the picker open over two agents, as `send` opens it.
+    fn picker(send: AgentSend) -> App {
+        let repo = super::edited_repo();
+        let mut app = common::app_on(&repo);
+        let rows = vec![
+            choice("claude", "t1", "app / 1", "idle"),
+            choice("rv", "t2", "app / 2", "blocked"),
+        ];
+        app.open_agent_picker(send, rows);
+        app
+    }
+
+    #[test]
+    fn the_picker_opens_modal_on_the_agents_this_tab_first() {
+        let app = picker(AgentSend::Comments);
+        assert_eq!(app.mode, Mode::AgentPick, "the picker is up");
+        assert!(app.mode.is_modal(), "it holds the view under it like every modal");
+        let picker = app.agent_picker.as_ref().expect("a picker");
+        assert_eq!(picker.picked().map(|c| c.address.as_str()), Some("t1"));
+        assert_eq!(
+            app.footer_bands(),
+            vec![
+                (FooterAction::SendToAgent, Band::Primary),
+                (FooterAction::ClosePicker, Band::Do),
+                (FooterAction::MoveRow, Band::Do),
+            ],
+            "the bar offers the send, the exit, and the move pair, and nothing else"
+        );
+    }
+
+    #[test]
+    fn the_highlight_moves_and_esc_cancels_without_sending() {
+        let repo = super::edited_repo();
+        let mut app = common::app_on(&repo);
+        super::comment_on(&mut app, '+', "note");
+        app.open_agent_picker(
+            AgentSend::Comments,
+            vec![choice("claude", "t1", "a / 1", "idle"), choice("rv", "t2", "a / 2", "idle")],
+        );
+        let keymap = Keymap::default();
+        press(&mut app, &keymap, KeyCode::Down);
+        press(&mut app, &keymap, KeyCode::Down);
+        assert_eq!(
+            app.agent_picker.as_ref().unwrap().cursor,
+            1,
+            "the highlight clamps to the last row"
+        );
+        press(&mut app, &keymap, KeyCode::Up);
+        assert_eq!(app.agent_picker.as_ref().unwrap().cursor, 0);
+
+        // `q` and `y` are inert: a habitual keystroke must neither end the review nor consume
+        // the comments while the picker holds them.
+        let status = app.status.clone();
+        press(&mut app, &keymap, KeyCode::Char('q'));
+        press(&mut app, &keymap, KeyCode::Char('y'));
+        assert_eq!(app.mode, Mode::AgentPick, "the picker owns every key it does not answer");
+        assert!(!app.should_quit, "`q` does not quit under the picker");
+        assert_eq!(app.store.len(), 1, "nothing was copied");
+        assert_eq!(app.status, status, "no send was attempted");
+
+        press(&mut app, &keymap, KeyCode::Esc);
+        assert_eq!(app.mode, Mode::Normal, "esc closes the picker");
+        assert!(app.agent_picker.is_none());
+        assert_eq!(app.store.len(), 1, "a cancelled choice sends nothing");
+    }
+
+    #[test]
+    fn the_taken_choice_names_the_agent_and_what_it_gets() {
+        let mut app = picker(AgentSend::Path("/w/app/a.rs".into()));
+        app.agent_picker_goto(1);
+        let (send, choice) = app.agent_picker_take().expect("a highlighted agent");
+        assert_eq!(choice.address, "t2", "the address the send pins, not a re-pick");
+        assert_eq!(send, AgentSend::Path("/w/app/a.rs".into()));
+        assert_eq!(app.mode, Mode::Normal, "taking the choice closes the picker");
+        assert!(app.agent_picker_take().is_none(), "one choice is one send");
+    }
+
+    #[test]
+    fn a_click_moves_the_highlight_within_the_box() {
+        let mut app = picker(AgentSend::Comments);
+        let area = Rect::new(0, 0, 120, 40);
+        // The second row's first cell, found through the same hit-test the dispatch uses.
+        let cell = (0..area.height)
+            .flat_map(|row| (0..area.width).map(move |col| (col, row)))
+            .find(|&(col, row)| ui::hit_agent_picker_row(area, &app, col, row) == Some(1))
+            .expect("the picker paints a second row");
+        handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: cell.0,
+                row: cell.1,
+                modifiers: KeyModifiers::NONE,
+            },
+            area,
+            &[],
+            &Keymap::default(),
+            &hq_deck::export::Clipboard,
+        )
+        .unwrap();
+        assert_eq!(app.mode, Mode::AgentPick, "a click on an unarmed row only moves on");
+        assert_eq!(app.agent_picker.as_ref().unwrap().cursor, 1);
+    }
 }
