@@ -38,8 +38,8 @@ Besides the SCM writes, hq-deck writes exactly two refs, `refs/worktree/reviewr/
 - On a local display, a clipboard tool: `wl-copy`, `xclip`, or `xsel`. `y` and `alt+y` copy through it.
   Over ssh, on a remote `hc` machine, or with no display at all, they copy through the terminal with OSC 52 instead, so the terminal you look at must support it (herdr-app, kitty, WezTerm, foot, Alacritty, and tmux with `set-clipboard on` do).
 - **`gh`** (GitHub) or **`glab`** (GitLab), authenticated. Only the **PR** tab needs one.
-- **`claude`** on `PATH`, optional.
-  Only the commit box's ✧ generator needs it, and only with `[commit_message].generator = "claude"`; the default is a summary from the changed file names.
+- **`claude`** or **`pi`** on `PATH`, optional.
+  Only the commit box's ✧ generator needs one, and only with `[commit_message].generator = "claude"` or `"pi"`; the default is a summary from the changed file names.
 
 ## Install
 
@@ -277,12 +277,13 @@ gitlab_host = "gitlab.com"      # one self-hosted GitLab, bare hostname
 comment = ["c"]
 
 [commit_message]                # the ✧ generator in the SCM commit box
-generator = "none"              # none: a summary from the file names | claude: claude -p writes it
-model = "haiku"                 # claude -p --model <model>
-extra_args = ["--strict-mcp-config"]
-max_diff_bytes = 16384          # the staged diff is truncated to this before it is piped in
+generator = "none"              # none: a summary from the file names | claude: claude -p | pi: pi -p
+# provider = "zai"              # pi only: --provider; needs `model`, claude rejects it
+# model = "haiku"               # the CLI's --model; unset: claude defaults to haiku, pi to its own model
+# extra_args = ["--strict-mcp-config"]   # default per generator; replaces that default when set
+max_diff_bytes = 16384          # the staged diff is truncated to this before it is sent
 timeout_secs = 60               # the generation is killed after this
-instructions = "Write a git commit message for the diff on stdin: …"
+instructions = "Write a git commit message for the provided diff: …"
 # instructions_file = "prompts/commit.md"   # instead of `instructions`, never both
 # branch_pattern = '(?P<ticket>[A-Z]+-\d+)'  # with `template`: a message shaped by the branch
 # template = "{ticket} {summary}"
@@ -297,12 +298,33 @@ By default the ✧ fills the box with a summary of the changed file names - `Upd
 `Update app.rs and 2 more` - read straight from `git diff --name-only`, off the frame loop.
 No model is called and nothing waits.
 
-With `generator = "claude"` it runs `claude -p --model <model> <extra_args…> <instructions>`
+With `generator = "claude"` it runs `claude -p [--model <model>] <extra_args…> <instructions>`
 with the staged diff on stdin instead.
+With `generator = "pi"` it runs
+`pi -p [--provider <provider>] [--model <model>] <extra_args…> <instructions + diff>`:
+`pi -p` reads only its arguments, so the diff travels in the prompt there.
+`provider` and `model` are pi's namespace and model name, the pair behind
+`pi --provider zai --model glm-5.3-flash`; `provider` needs `model`, and `claude` rejects it.
 Either way it only writes into an **empty** commit box, and only if the box is still empty and
-still focused when the answer arrives — whatever you typed in the meantime wins.
-A `claude` failure (missing binary, a timeout, a non-zero exit) lands the same filename summary,
+still focused when the answer arrives - whatever you typed in the meantime wins.
+A generator failure (missing binary, a timeout, a non-zero exit) lands the same filename summary,
 so the box is never left empty and the pane never blocks.
+
+`extra_args` defaults differ per CLI, because each needs different flags to act as a one-shot
+text transform: `claude` defaults to `["--strict-mcp-config"]`, `pi` to
+`["--no-session", "--no-tools", "--no-extensions", "--no-skills", "--no-prompt-templates",
+"--no-context-files", "--no-mcp"]` - no tools (a message must not touch the worktree), no session
+files, and no agent resources loaded per call.
+Setting `extra_args` replaces the chosen generator's defaults wholesale.
+`model` behaves the same way: `claude` defaults to `haiku` when it is omitted, while `pi` is left
+to the model its own settings already picked.
+
+```toml
+[commit_message]
+generator = "pi"
+provider = "zai"
+model = "glm-5.3-flash"
+```
 
 A repository can override the section for itself in **`.hq-deck.toml`** at its root:
 
@@ -341,8 +363,8 @@ feat(ai): IDC-29308 Add retry to the upload client
 Ticket: https://jira.example.com/browse/IDC-29308
 ```
 
-The model, when `generator = "claude"`, writes only the summary; the prefix and the ticket come
-from the branch, so they are right either way.
+The model, when `generator` is `"claude"` or `"pi"`, writes only the summary; the prefix and the
+ticket come from the branch, so they are right either way.
 The two keys come together, and every placeholder must name
 `summary` or a group of the pattern; anything else is a config error at load.
 

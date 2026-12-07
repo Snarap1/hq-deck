@@ -108,7 +108,7 @@ World results land through `land_world_completion`: input-tagged, latest-wins, r
   - No `ratatui` in `porcelain.rs`, `drawers.rs`, or `ops.rs`.
 - `src/scm_panel.rs` - SCM mode's whole state: Staged/Changes sections, the commit box's char-indexed buffer, the seven drawers, the context menu, the pending confirm.
   `App` holds one field (`scm`) and delegating methods; keep SCM state here, not in `app.rs`.
-- `src/commit_msg.rs` - the ✧ generator: `spawn(repo, config)` produces the summary line on a worker thread - from the file names alone (`[commit_message].generator = "none"`, the default) or, with `"claude"`, by running `claude -p` on the staged diff (any failure falls back to the file names).
+- `src/commit_msg.rs` - the ✧ generator: `spawn(repo, config)` produces the summary line on a worker thread - from the file names alone (`[commit_message].generator = "none"`, the default) or, with `"claude"`/`"pi"`, by running `claude -p` (diff on stdin) or `pi -p` (diff in the prompt, with optional `--provider`/`--model`) on the staged diff (any failure falls back to the file names).
   A branch template wraps that line either way.
 - `src/commit_template.rs` - the branch template (`branch_pattern` + `template`): validated at config load, rendered around the generator's summary line when the branch matches.
   Pure.

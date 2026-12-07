@@ -2,7 +2,7 @@
 
 Mock at **system boundaries** only:
 
-- External processes and services: `hc`/`herdr` (agent send), `gh`/`glab` (the PR tab), `claude -p` (the commit-message generator), clipboard tools
+- External processes and services: `hc`/`herdr` (agent send), `gh`/`glab` (the PR tab), `claude -p`/`pi -p` (the commit-message generator), clipboard tools
 - Time/randomness
 - The terminal (the renderer draws into a `TestBackend`; no real tty)
 - File system (sometimes: prefer a real temporary directory)

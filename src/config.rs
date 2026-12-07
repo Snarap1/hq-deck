@@ -81,8 +81,9 @@ const PLUGIN_CONFIG_KEYS: [&str; 8] = [
 
 /// `[commit_message]`'s keys, shared by the global config and a per-repo `.hq-deck.toml`
 /// override (`commit_message_config`).
-const COMMIT_MESSAGE_KEYS: [&str; 9] = [
+const COMMIT_MESSAGE_KEYS: [&str; 10] = [
     "generator",
+    "provider",
     "model",
     "extra_args",
     "max_diff_bytes",
@@ -93,19 +94,21 @@ const COMMIT_MESSAGE_KEYS: [&str; 9] = [
     "template",
 ];
 
-/// The default prompt sent on stdin, unless overridden by `[commit_message].instructions` or
-/// `.instructions_file` (draft §4.2). Ported verbatim from `suggest.rs`.
-const DEFAULT_COMMIT_INSTRUCTIONS: &str = "Write a git commit message for the diff on stdin: one imperative subject line under 72 characters, no quotes, no trailing period. Reply with ONLY the message line.";
+/// The default prompt sent with the diff, unless overridden by `[commit_message].instructions`
+/// or `.instructions_file` (draft §4.2). Transport-neutral: `claude` gets the diff on stdin,
+/// `pi` in the prompt itself. Ported from `suggest.rs`.
+const DEFAULT_COMMIT_INSTRUCTIONS: &str = "Write a git commit message for the provided diff: one imperative subject line under 72 characters, no quotes, no trailing period. Reply with ONLY the message line.";
 
-/// Who writes the ✧ suggestion's summary line: the filename fallback, or the `claude` CLI. The
-/// fallback is the default - asking for a message costs one cheap `git diff --name-only` and
-/// never waits on a model; `claude` is the opt-in. The branch template wraps either line the
-/// same way.
+/// Who writes the ✧ suggestion's summary line: the filename fallback, or one of the agent CLIs.
+/// The fallback is the default - asking for a message costs one cheap `git diff --name-only`
+/// and never waits on a model; `claude` and `pi` are the opt-ins. The branch template wraps
+/// either line the same way.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CommitGenerator {
     #[default]
     None,
     Claude,
+    Pi,
 }
 
 impl CommitGenerator {
@@ -113,20 +116,49 @@ impl CommitGenerator {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Claude => "claude",
+            Self::Pi => "pi",
             Self::None => "none",
         }
     }
 }
 
-/// The AI commit-message generator's configuration: `claude -p --model <model> <extra_args…>
-/// <instructions>`, the diff piped on stdin, capped at `max_diff_bytes` and killed after
+/// The flags that make each CLI a one-shot text transform: `claude -p` is already quiet, while
+/// `pi -p` would otherwise load sessions, tools, extensions, and MCP servers - none of which a
+/// commit message needs, and tools in particular could touch the worktree.
+fn default_extra_args(generator: CommitGenerator) -> &'static [&'static str] {
+    match generator {
+        CommitGenerator::Claude => &["--strict-mcp-config"],
+        CommitGenerator::Pi => &[
+            "--no-session",
+            "--no-tools",
+            "--no-extensions",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-context-files",
+            "--no-mcp",
+        ],
+        CommitGenerator::None => &[],
+    }
+}
+
+/// The AI commit-message generator's configuration. With `generator = "claude"` it runs
+/// `claude -p [--model <model>] <extra_args…> <instructions>` and pipes the diff on stdin; with
+/// `"pi"` it runs `pi -p [--provider <provider>] [--model <model>] <extra_args…>
+/// <instructions + diff>` instead, since `pi -p` reads its prompt only from the arguments.
+/// Either way the diff is capped at `max_diff_bytes` and the call is killed after
 /// `timeout_secs` — see [`crate::commit_msg`]. Resolved from `[commit_message]` in the shared
 /// plugin config, then overridden per repo by `.hq-deck.toml` (`commit_message_config`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommitMessageConfig {
     generator: CommitGenerator,
-    model: String,
-    extra_args: Vec<String>,
+    /// `pi`'s `--provider`: the model namespace to search. `claude` has no such notion.
+    provider: Option<String>,
+    /// `None` means the generator's own default: `claude` falls back to `"haiku"`, `pi` to
+    /// whatever model its own settings name.
+    model: Option<String>,
+    /// `None` means the generator's own default, so switching `generator` also switches the
+    /// flags unless the user named their own.
+    extra_args: Option<Vec<String>>,
     max_diff_bytes: usize,
     timeout_secs: u64,
     instructions: String,
@@ -139,8 +171,9 @@ impl Default for CommitMessageConfig {
     fn default() -> Self {
         Self {
             generator: CommitGenerator::default(),
-            model: "haiku".to_owned(),
-            extra_args: vec!["--strict-mcp-config".to_owned()],
+            provider: None,
+            model: None,
+            extra_args: None,
             max_diff_bytes: 16 * 1024,
             timeout_secs: 60,
             instructions: DEFAULT_COMMIT_INSTRUCTIONS.to_owned(),
@@ -156,15 +189,34 @@ impl CommitMessageConfig {
 
     /// Whether the summary line comes from the model rather than the filename fallback.
     pub fn uses_model(&self) -> bool {
-        self.generator == CommitGenerator::Claude
+        self.generator != CommitGenerator::None
     }
 
-    pub fn model(&self) -> &str {
-        &self.model
+    /// The `--model` value: the configured one, else `"haiku"` for `claude`, else `None` so
+    /// `pi` uses the model its own settings already picked.
+    pub fn model(&self) -> Option<&str> {
+        match (&self.model, self.generator) {
+            (Some(model), _) => Some(model),
+            (None, CommitGenerator::Claude) => Some("haiku"),
+            (None, _) => None,
+        }
     }
 
-    pub fn extra_args(&self) -> &[String] {
-        &self.extra_args
+    /// `pi`'s `--provider`; `None` leaves the provider to the model's `provider/model` spelling
+    /// or to pi's own default.
+    pub fn provider(&self) -> Option<&str> {
+        self.provider.as_deref()
+    }
+
+    /// The flags the chosen CLI receives before the prompt: the user's `extra_args` when set,
+    /// else the generator's default.
+    pub fn extra_args(&self) -> Vec<String> {
+        match &self.extra_args {
+            Some(args) => args.clone(),
+            None => {
+                default_extra_args(self.generator).iter().map(|arg| (*arg).to_owned()).collect()
+            }
+        }
     }
 
     pub fn max_diff_bytes(&self) -> usize {
@@ -193,8 +245,9 @@ impl CommitMessageConfig {
     ) -> Self {
         Self {
             generator: CommitGenerator::Claude,
-            model: model.to_owned(),
-            extra_args: extra_args.iter().map(|s| (*s).to_owned()).collect(),
+            provider: None,
+            model: Some(model.to_owned()),
+            extra_args: Some(extra_args.iter().map(|s| (*s).to_owned()).collect()),
             max_diff_bytes,
             timeout_secs,
             instructions: instructions.to_owned(),
@@ -334,8 +387,9 @@ impl PluginConfig {
             "keybindings": keybindings,
             "commit_message": {
                 "generator": self.commit_message.generator.as_str(),
-                "model": self.commit_message.model,
-                "extra_args": self.commit_message.extra_args,
+                "provider": self.commit_message.provider,
+                "model": self.commit_message.model(),
+                "extra_args": self.commit_message.extra_args(),
                 "max_diff_bytes": self.commit_message.max_diff_bytes,
                 "timeout_secs": self.commit_message.timeout_secs,
                 "instructions": self.commit_message.instructions,
@@ -538,10 +592,11 @@ fn apply_commit_message_table(
         ));
     }
     if let Some(value) = table.get("generator") {
-        let expected = "one of claude, none";
+        let expected = "one of claude, pi, none";
         let generator = string_value(path, "commit_message.generator", value, expected)?;
         config.generator = match generator {
             "claude" => CommitGenerator::Claude,
+            "pi" => CommitGenerator::Pi,
             "none" => CommitGenerator::None,
             other => {
                 return Err(PluginConfigError::new(
@@ -553,12 +608,20 @@ fn apply_commit_message_table(
             }
         };
     }
+    if let Some(value) = table.get("provider") {
+        let expected = "a non-empty provider name";
+        let provider = string_value(path, "commit_message.provider", value, expected)?;
+        if provider.trim().is_empty() {
+            return Err(value_error(path, "commit_message.provider", expected));
+        }
+        config.provider = Some(provider.to_owned());
+    }
     if let Some(value) = table.get("model") {
         let model = string_value(path, "commit_message.model", value, "a non-empty model name")?;
         if model.trim().is_empty() {
             return Err(value_error(path, "commit_message.model", "a non-empty model name"));
         }
-        model.clone_into(&mut config.model);
+        config.model = Some(model.to_owned());
     }
     if let Some(value) = table.get("extra_args") {
         let expected = "an array of strings";
@@ -572,7 +635,7 @@ fn apply_commit_message_table(
             };
             args.push(s.to_owned());
         }
-        config.extra_args = args;
+        config.extra_args = Some(args);
     }
     if let Some(value) = table.get("max_diff_bytes") {
         let n = positive_integer(path, "commit_message.max_diff_bytes", value)?;
@@ -617,8 +680,34 @@ fn apply_commit_message_table(
         }
         text.clone_into(&mut config.instructions);
     }
+    apply_provider_choice(path, &config)?;
     apply_branch_template(path, table, &mut config)?;
     Ok(config)
+}
+
+/// `provider` names the namespace `model` is looked up in, which only `pi` has; it is also
+/// useless without a model. Validated after the merge, so a global `provider` with a repo's
+/// `generator`/`model` is judged as the pair the app will actually run.
+fn apply_provider_choice(
+    path: &Path,
+    config: &CommitMessageConfig,
+) -> Result<(), PluginConfigError> {
+    if config.provider.is_none() {
+        return Ok(());
+    }
+    if config.generator == CommitGenerator::Claude {
+        return Err(PluginConfigError::new(
+            path,
+            "invalid value for `commit_message.provider`: only `commit_message.generator = \"pi\"` has a provider",
+        ));
+    }
+    if config.model.is_none() {
+        return Err(PluginConfigError::new(
+            path,
+            "invalid value for `commit_message.provider`: `commit_message.model` must be set with it",
+        ));
+    }
+    Ok(())
 }
 
 /// `branch_pattern` and `template` merge per key over `config`'s pair like every other key,
@@ -1121,7 +1210,7 @@ mod tests {
         let commit_message = config.commit_message();
         assert_eq!(commit_message.generator(), super::CommitGenerator::Claude);
         assert!(commit_message.uses_model());
-        assert_eq!(commit_message.model(), "sonnet");
+        assert_eq!(commit_message.model(), Some("sonnet"));
         assert!(commit_message.extra_args().is_empty());
         assert_eq!(commit_message.max_diff_bytes(), 4096);
         assert_eq!(commit_message.timeout(), std::time::Duration::from_secs(30));
@@ -1142,6 +1231,94 @@ mod tests {
             .unwrap();
         let config = super::plugin_config_in(dir.path()).unwrap();
         assert_eq!(config.commit_message().generator(), super::CommitGenerator::None);
+    }
+
+    #[test]
+    fn the_generator_picks_its_own_default_extra_args_unless_the_user_sets_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = super::plugin_config_in(dir.path()).unwrap();
+        assert!(config.commit_message().extra_args().is_empty());
+
+        std::fs::write(dir.path().join("config.toml"), "[commit_message]\ngenerator = \"pi\"\n")
+            .unwrap();
+        let config = super::plugin_config_in(dir.path()).unwrap();
+        let commit_message = config.commit_message();
+        assert_eq!(commit_message.generator(), super::CommitGenerator::Pi);
+        assert!(commit_message.uses_model());
+        assert_eq!(commit_message.model(), None);
+        assert!(commit_message.extra_args().contains(&"--no-tools".to_owned()));
+        assert_eq!(config.to_json()["commit_message"]["generator"], "pi");
+
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[commit_message]\ngenerator = \"claude\"\n",
+        )
+        .unwrap();
+        let config = super::plugin_config_in(dir.path()).unwrap();
+        assert_eq!(config.commit_message().model(), Some("haiku"));
+        assert_eq!(config.commit_message().extra_args(), ["--strict-mcp-config"]);
+
+        // An explicit list wins over both defaults.
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[commit_message]\ngenerator = \"pi\"\nextra_args = [\"--foo\"]\n",
+        )
+        .unwrap();
+        let config = super::plugin_config_in(dir.path()).unwrap();
+        assert_eq!(config.commit_message().extra_args(), ["--foo"]);
+    }
+
+    #[test]
+    fn pi_can_name_a_provider_and_claude_cannot() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[commit_message]\ngenerator = \"pi\"\nprovider = \"zai\"\nmodel = \"glm-5.3-flash\"\n",
+        )
+        .unwrap();
+        let config = super::plugin_config_in(dir.path()).unwrap();
+        assert_eq!(config.commit_message().provider(), Some("zai"));
+        assert_eq!(config.commit_message().model(), Some("glm-5.3-flash"));
+        assert_eq!(config.to_json()["commit_message"]["provider"], "zai");
+
+        // A provider searches for a model, so there must be one.
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[commit_message]\ngenerator = \"pi\"\nprovider = \"zai\"\n",
+        )
+        .unwrap();
+        let error = super::plugin_config_in(dir.path()).unwrap_err().to_string();
+        assert!(error.contains("commit_message.model"), "{error}");
+
+        // claude has no provider flag.
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[commit_message]\ngenerator = \"claude\"\nprovider = \"zai\"\nmodel = \"haiku\"\n",
+        )
+        .unwrap();
+        let error = super::plugin_config_in(dir.path()).unwrap_err().to_string();
+        assert!(error.contains("only `commit_message.generator = \"pi\"`"), "{error}");
+    }
+
+    #[test]
+    fn a_repo_can_pick_pi_for_a_provider_named_in_the_global_config() {
+        let config_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config_dir.path().join("config.toml"),
+            "[commit_message]\nprovider = \"zai\"\nmodel = \"glm-5.3-flash\"\n",
+        )
+        .unwrap();
+        let plugin = super::plugin_config_in(config_dir.path()).unwrap();
+        assert_eq!(plugin.commit_message().generator(), super::CommitGenerator::None);
+        assert_eq!(plugin.commit_message().provider(), Some("zai"));
+
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join(".hq-deck.toml"), "[commit_message]\ngenerator = \"pi\"\n")
+            .unwrap();
+        let resolved = super::commit_message_config(&plugin, repo.path()).unwrap();
+        assert_eq!(resolved.generator(), super::CommitGenerator::Pi);
+        assert_eq!(resolved.provider(), Some("zai"));
+        assert_eq!(resolved.model(), Some("glm-5.3-flash"));
     }
 
     #[test]

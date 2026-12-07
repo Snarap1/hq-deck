@@ -1,11 +1,15 @@
-//! The ✧ commit-message suggestion: ask the configured `claude` CLI to summarize the pending
-//! diff, falling back to a filename-based heuristic when the CLI is missing, slow, or fails.
-//! Runs on a background thread so the frame loop stays responsive; the event loop polls the
+//! The ✧ commit-message suggestion: ask the configured agent CLI (`claude` or `pi`) to summarize
+//! the pending diff, falling back to a filename-based heuristic when the CLI is missing, slow, or
+//! fails. Runs on a background thread so the frame loop stays responsive; the event loop polls the
 //! returned channel from its tick.
 //!
-//! The model, extra args, diff cap, timeout, and prompt are read from [`CommitMessageConfig`].
+//! The provider/model pair, extra args, diff cap, timeout, and prompt are read from
+//! [`CommitMessageConfig`].
 //! With `[commit_message].generator = "none"` the CLI is not asked at all: the filename summary
 //! alone stands in, from file names only, so the box fills in a frame or two.
+//!
+//! `claude -p` takes the diff on stdin; `pi -p` reads only its arguments, so there the diff is
+//! appended to the prompt itself.
 //!
 //! With a branch template configured, the line produced (the model's or the fallback's) is
 //! only the summary: the template around it comes from the branch name, never from the model.
@@ -16,7 +20,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use crate::config::CommitMessageConfig;
+use crate::config::{CommitGenerator, CommitMessageConfig};
 
 /// Spawn generation for `repo`'s pending diff; the result arrives on the channel. Always yields
 /// exactly one message (the fallback is used on any failure). The diff itself is read on this
@@ -66,7 +70,7 @@ fn prompt(config: &CommitMessageConfig, branch: Option<&str>) -> String {
 }
 
 fn generate(diff: &str, files: &[String], config: &CommitMessageConfig, prompt: &str) -> String {
-    match ask_claude(diff, config, prompt) {
+    match ask_model(diff, config, prompt) {
         Some(message) => message,
         None => fallback(files),
     }
@@ -96,34 +100,67 @@ fn truncate_diff(diff: &str, max_bytes: usize) -> String {
     input
 }
 
-/// `claude -p --model <model> <extra_args…> <prompt>`, the grammar `ask_claude` spawns —
-/// pulled out so argv construction is testable without touching a process.
-fn argv<'a>(config: &'a CommitMessageConfig, prompt: &'a str) -> Vec<&'a str> {
-    let mut args = vec!["-p", "--model", config.model()];
-    args.extend(config.extra_args().iter().map(String::as_str));
-    args.push(prompt);
+/// `<program> -p [--provider <provider>] [--model <model>] <extra_args…> <prompt>`, the grammar
+/// both generators spawn — pulled out so argv construction is testable without touching a
+/// process. `--model` is left out when the config names none, so `pi` falls back to its own
+/// configured model; `--provider` is `pi`'s model namespace (claude's config rejects it).
+fn argv(config: &CommitMessageConfig, prompt: &str) -> Vec<String> {
+    let mut args = vec!["-p".to_owned()];
+    if let Some(provider) = config.provider() {
+        args.push("--provider".to_owned());
+        args.push(provider.to_owned());
+    }
+    if let Some(model) = config.model() {
+        args.push("--model".to_owned());
+        args.push(model.to_owned());
+    }
+    args.extend(config.extra_args());
+    args.push(prompt.to_owned());
     args
 }
 
-/// One subject line from the `claude` CLI, or `None` on any failure.
-fn ask_claude(diff: &str, config: &CommitMessageConfig, prompt: &str) -> Option<String> {
+/// `pi -p` reads its prompt from the arguments alone, so the diff travels with the instructions.
+fn pi_prompt(prompt: &str, diff: &str) -> String {
+    format!("{prompt}\n\nDiff:\n{diff}")
+}
+
+/// One subject line from the configured CLI, or `None` on any failure.
+fn ask_model(diff: &str, config: &CommitMessageConfig, prompt: &str) -> Option<String> {
     let input = truncate_diff(diff, config.max_diff_bytes());
-    let spawned = Command::new("claude")
-        .args(argv(config, prompt))
-        .stdin(Stdio::piped())
+    let (program, args, stdin) = match config.generator() {
+        CommitGenerator::None => return None,
+        CommitGenerator::Claude => ("claude", argv(config, prompt), Some(input)),
+        CommitGenerator::Pi => ("pi", argv(config, &pi_prompt(prompt, &input)), None),
+    };
+    run_once(program, &args, stdin.as_deref(), config.timeout())
+}
+
+/// Spawn `program`, feed it `input` on stdin when one is given, and wait up to `timeout`.
+fn run_once(
+    program: &str,
+    args: &[String],
+    input: Option<&str>,
+    timeout: Duration,
+) -> Option<String> {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn();
-    let Ok(mut child) = spawned else { return None };
-    if let Some(stdin) = child.stdin.take() {
-        let mut stdin = stdin;
+        .stderr(Stdio::null());
+    let Ok(mut child) = command.spawn() else { return None };
+    if let Some(input) = input {
+        let Some(mut stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            return None;
+        };
         if stdin.write_all(input.as_bytes()).is_err() {
             let _ = child.kill();
             return None;
         }
-        // Dropping stdin closes it so claude sees EOF.
+        // Dropping stdin closes it so the CLI sees EOF.
     }
-    wait_with_timeout(child, config.timeout())
+    wait_with_timeout(child, timeout)
 }
 
 /// Wait for the child up to `timeout`; kill it and give up on overrun.
@@ -184,25 +221,60 @@ mod tests {
 
     #[test]
     fn argv_uses_the_configured_model_and_extra_args() {
-        let config = config();
+        let config = CommitMessageConfig::for_test(
+            "haiku",
+            &["--strict-mcp-config"],
+            16 * 1024,
+            60,
+            "rules",
+        );
         let args = argv(&config, config.instructions());
-        assert_eq!(args[0], "-p");
-        assert_eq!(args[1], "--model");
-        assert_eq!(args[2], "haiku");
-        assert_eq!(args[3], "--strict-mcp-config");
-        assert_eq!(args.last(), Some(&config.instructions()));
+        assert_eq!(args, ["-p", "--model", "haiku", "--strict-mcp-config", "rules"]);
     }
 
     #[test]
     fn argv_reflects_a_custom_model() {
         let config = CommitMessageConfig::for_test("sonnet", &[], 16 * 1024, 60, "prompt");
-        assert_eq!(argv(&config, config.instructions()), vec!["-p", "--model", "sonnet", "prompt"]);
+        assert_eq!(argv(&config, config.instructions()), ["-p", "--model", "sonnet", "prompt"]);
     }
 
     #[test]
     fn argv_with_empty_extra_args_carries_only_the_prompt_after_the_model() {
         let config = CommitMessageConfig::for_test("haiku", &[], 16 * 1024, 60, "prompt");
-        assert_eq!(argv(&config, config.instructions()), vec!["-p", "--model", "haiku", "prompt"]);
+        assert_eq!(argv(&config, config.instructions()), ["-p", "--model", "haiku", "prompt"]);
+    }
+
+    #[test]
+    fn pi_argv_carries_the_diff_in_the_prompt_under_the_pi_default_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[commit_message]\ngenerator = \"pi\"\nprovider = \"zai\"\nmodel = \"glm-5.3-flash\"\n",
+        )
+        .unwrap();
+        let config = config_from(&dir);
+
+        let prompt = pi_prompt("write it", "diff --git a/x b/x");
+        assert_eq!(prompt, "write it\n\nDiff:\ndiff --git a/x b/x");
+
+        let args = argv(&config, &prompt);
+        assert_eq!(args[..5], ["-p", "--provider", "zai", "--model", "glm-5.3-flash"]);
+        assert!(args.contains(&"--no-tools".to_owned()));
+        assert!(args.contains(&"--no-session".to_owned()));
+        assert!(args.contains(&"--no-mcp".to_owned()));
+        assert!(!args.contains(&"--strict-mcp-config".to_owned()));
+        assert_eq!(args.last(), Some(&prompt));
+    }
+
+    #[test]
+    fn pi_without_a_configured_model_leaves_the_choice_to_pi() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), "[commit_message]\ngenerator = \"pi\"\n")
+            .unwrap();
+        let args = argv(&config_from(&dir), "write it");
+        assert_eq!(args.first(), Some(&"-p".to_owned()));
+        assert!(!args.contains(&"--model".to_owned()));
+        assert!(args.contains(&"--no-tools".to_owned()));
     }
 
     #[test]
@@ -374,12 +446,12 @@ template = "{type}({scope|lower}): {ticket} {summary}"
         )
         .unwrap();
         let plugin = crate::config::plugin_config_in(config_dir.path()).unwrap();
-        assert_eq!(plugin.commit_message().model(), "global-model");
+        assert_eq!(plugin.commit_message().model(), Some("global-model"));
 
         // No override file: the repo resolves to the global section unchanged.
         let repo = tempfile::tempdir().unwrap();
         let resolved = commit_message_config(&plugin, repo.path()).unwrap();
-        assert_eq!(resolved.model(), "global-model");
+        assert_eq!(resolved.model(), Some("global-model"));
 
         // A repo-root override replaces only the fields it names; the rest keeps the global
         // section's values (`extra_args` here is untouched).
@@ -389,7 +461,7 @@ template = "{type}({scope|lower}): {ticket} {summary}"
         )
         .unwrap();
         let resolved = commit_message_config(&plugin, repo.path()).unwrap();
-        assert_eq!(resolved.model(), "repo-model");
+        assert_eq!(resolved.model(), Some("repo-model"));
         assert_eq!(resolved.extra_args(), plugin.commit_message().extra_args());
 
         // An invalid override is reported, not silently ignored or falling back to the global
