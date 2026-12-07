@@ -122,19 +122,33 @@ pub fn discard(repo: &Path, entry: &FileEntry) -> Result<()> {
 /// staged (that is what would be committed), else the working-tree diff. Untracked files only
 /// appear as names, so they ride along in the returned path list either way.
 pub fn diff_for_message(repo: &Path) -> Result<(String, Vec<String>)> {
-    let staged = git(repo, &["diff", "--cached", "--stat", "--patch"])?;
-    let (diff, names_args): (String, &[&str]) = if staged.trim().is_empty() {
-        let unstaged = git(repo, &["diff", "--stat", "--patch"])?;
-        (unstaged, &["diff", "--name-only"])
+    let staged_diff = git(repo, &["diff", "--cached", "--stat", "--patch"])?;
+    let (diff, staged) = if staged_diff.trim().is_empty() {
+        (git(repo, &["diff", "--stat", "--patch"])?, false)
     } else {
-        (staged, &["diff", "--cached", "--name-only"])
+        (staged_diff, true)
     };
-    let mut files = nonempty_lines(&git(repo, names_args)?);
-    if files.is_empty() {
-        // Nothing tracked changed: describe the untracked files instead.
-        files = nonempty_lines(&git(repo, &["ls-files", "--others", "--exclude-standard"])?);
+    Ok((diff, message_names(repo, staged)?))
+}
+
+/// Just the names [`diff_for_message`] covers, without reading any patch text: a generator with
+/// no model ([`crate::commit_msg`]) describes its files and nothing else, so a disabled ✧ costs
+/// one cheap `--name-only` call instead of a diff.
+pub fn files_for_message(repo: &Path) -> Result<Vec<String>> {
+    let staged = nonempty_lines(&git(repo, &["diff", "--cached", "--name-only"])?);
+    if staged.is_empty() { message_names(repo, false) } else { Ok(staged) }
+}
+
+/// The file names of one side of the message diff: `staged` names the staged set, else the
+/// working-tree set; untracked files when that side names nothing.
+fn message_names(repo: &Path, staged: bool) -> Result<Vec<String>> {
+    let args: &[&str] =
+        if staged { &["diff", "--cached", "--name-only"] } else { &["diff", "--name-only"] };
+    let files = nonempty_lines(&git(repo, args)?);
+    if !files.is_empty() {
+        return Ok(files);
     }
-    Ok((diff, files))
+    Ok(nonempty_lines(&git(repo, &["ls-files", "--others", "--exclude-standard"])?))
 }
 
 /// Repo-relative roots of ignored paths. Deliberately a SECOND status call with

@@ -38,7 +38,8 @@ Besides the SCM writes, hq-deck writes exactly two refs, `refs/worktree/reviewr/
 - On a local display, a clipboard tool: `wl-copy`, `xclip`, or `xsel`. `y` and `alt+y` copy through it.
   Over ssh, on a remote `hc` machine, or with no display at all, they copy through the terminal with OSC 52 instead, so the terminal you look at must support it (herdr-app, kitty, WezTerm, foot, Alacritty, and tmux with `set-clipboard on` do).
 - **`gh`** (GitHub) or **`glab`** (GitLab), authenticated. Only the **PR** tab needs one.
-- **`claude`** on `PATH`. Only the commit box's ✧ message generator needs it.
+- **`claude`** on `PATH`, optional.
+  Only the commit box's ✧ generator needs it, and only with `[commit_message].generator = "claude"`; the default is a summary from the changed file names.
 
 ## Install
 
@@ -276,6 +277,7 @@ gitlab_host = "gitlab.com"      # one self-hosted GitLab, bare hostname
 comment = ["c"]
 
 [commit_message]                # the ✧ generator in the SCM commit box
+generator = "none"              # none: a summary from the file names | claude: claude -p writes it
 model = "haiku"                 # claude -p --model <model>
 extra_args = ["--strict-mcp-config"]
 max_diff_bytes = 16384          # the staged diff is truncated to this before it is piped in
@@ -291,16 +293,22 @@ shows the error and recovers on the next refresh after you fix it.
 
 ### Commit message generator
 
-The ✧ in the commit box runs `claude -p --model <model> <extra_args…> <instructions>` with the
-staged diff on stdin, off the frame loop. It only writes into an **empty** commit box, and only
-if the box is still empty and still focused when the answer arrives — whatever you typed in the
-meantime wins. Any failure (no `claude`, a timeout, a non-zero exit) lands a filename summary
-instead, so the box is never left empty and the pane never blocks.
+By default the ✧ fills the box with a summary of the changed file names - `Update app.rs`,
+`Update app.rs and 2 more` - read straight from `git diff --name-only`, off the frame loop.
+No model is called and nothing waits.
+
+With `generator = "claude"` it runs `claude -p --model <model> <extra_args…> <instructions>`
+with the staged diff on stdin instead.
+Either way it only writes into an **empty** commit box, and only if the box is still empty and
+still focused when the answer arrives — whatever you typed in the meantime wins.
+A `claude` failure (missing binary, a timeout, a non-zero exit) lands the same filename summary,
+so the box is never left empty and the pane never blocks.
 
 A repository can override the section for itself in **`.hq-deck.toml`** at its root:
 
 ```toml
 [commit_message]
+generator = "claude"
 model = "sonnet"
 instructions_file = ".github/commit-style.md"
 ```
@@ -315,9 +323,9 @@ that moment instead of blocking the rest of the pane.
 
 `branch_pattern` and `template` shape the message by the branch it is written on.
 The pattern is a regex searched in the current branch name.
-When it matches, the message is `template` with `{summary}` replaced by the generated line and
+When it matches, the message is `template` with `{summary}` replaced by the summary line and
 `{name}` by the named group `name`; `{name|lower}` lowercases it.
-When it does not match, or `HEAD` is detached, the message is the generated line alone.
+When it does not match, or `HEAD` is detached, the message is the summary line alone.
 
 ```toml
 [commit_message]
@@ -333,8 +341,9 @@ feat(ai): IDC-29308 Add retry to the upload client
 Ticket: https://jira.example.com/browse/IDC-29308
 ```
 
-The model writes only the summary; the prefix and the ticket come from the branch, so they are
-right even when the fallback runs. The two keys come together, and every placeholder must name
+The model, when `generator = "claude"`, writes only the summary; the prefix and the ticket come
+from the branch, so they are right either way.
+The two keys come together, and every placeholder must name
 `summary` or a group of the pattern; anything else is a config error at load.
 
 ### Theme

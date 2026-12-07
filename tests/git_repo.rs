@@ -1226,3 +1226,28 @@ fn a_conflicting_merge_leaves_u_entries_in_status() {
         status.unstaged
     );
 }
+
+#[test]
+fn message_file_names_and_the_message_diff_name_the_same_side() {
+    use hq_deck::git::porcelain::{diff_for_message, files_for_message};
+    let r = Repo::init();
+    r.write("a.rs", "one\n");
+    r.commit_all("init");
+
+    // Nothing tracked changed: the untracked files are what a message would describe, and the
+    // names-only call agrees with the diff call it stands in for.
+    r.write("new.rs", "n\n");
+    assert_eq!(files_for_message(r.path()).unwrap(), vec!["new.rs"]);
+    assert_eq!(diff_for_message(r.path()).unwrap().1, vec!["new.rs"]);
+
+    // A worktree edit is named while nothing is staged.
+    r.write("a.rs", "two\n");
+    assert_eq!(files_for_message(r.path()).unwrap(), vec!["a.rs"]);
+    assert_eq!(diff_for_message(r.path()).unwrap().1, vec!["a.rs"]);
+
+    // A staged change wins over the worktree side, the same way the diff is picked.
+    r.write("b.rs", "b\n");
+    r.git(&["add", "b.rs"]);
+    assert_eq!(files_for_message(r.path()).unwrap(), vec!["b.rs"]);
+    assert_eq!(diff_for_message(r.path()).unwrap().1, vec!["b.rs"]);
+}

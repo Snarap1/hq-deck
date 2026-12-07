@@ -81,7 +81,8 @@ const PLUGIN_CONFIG_KEYS: [&str; 8] = [
 
 /// `[commit_message]`'s keys, shared by the global config and a per-repo `.hq-deck.toml`
 /// override (`commit_message_config`).
-const COMMIT_MESSAGE_KEYS: [&str; 8] = [
+const COMMIT_MESSAGE_KEYS: [&str; 9] = [
+    "generator",
     "model",
     "extra_args",
     "max_diff_bytes",
@@ -96,12 +97,34 @@ const COMMIT_MESSAGE_KEYS: [&str; 8] = [
 /// `.instructions_file` (draft §4.2). Ported verbatim from `suggest.rs`.
 const DEFAULT_COMMIT_INSTRUCTIONS: &str = "Write a git commit message for the diff on stdin: one imperative subject line under 72 characters, no quotes, no trailing period. Reply with ONLY the message line.";
 
+/// Who writes the ✧ suggestion's summary line: the filename fallback, or the `claude` CLI. The
+/// fallback is the default - asking for a message costs one cheap `git diff --name-only` and
+/// never waits on a model; `claude` is the opt-in. The branch template wraps either line the
+/// same way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CommitGenerator {
+    #[default]
+    None,
+    Claude,
+}
+
+impl CommitGenerator {
+    /// The config-file spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::None => "none",
+        }
+    }
+}
+
 /// The AI commit-message generator's configuration: `claude -p --model <model> <extra_args…>
 /// <instructions>`, the diff piped on stdin, capped at `max_diff_bytes` and killed after
 /// `timeout_secs` — see [`crate::commit_msg`]. Resolved from `[commit_message]` in the shared
 /// plugin config, then overridden per repo by `.hq-deck.toml` (`commit_message_config`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommitMessageConfig {
+    generator: CommitGenerator,
     model: String,
     extra_args: Vec<String>,
     max_diff_bytes: usize,
@@ -115,6 +138,7 @@ pub struct CommitMessageConfig {
 impl Default for CommitMessageConfig {
     fn default() -> Self {
         Self {
+            generator: CommitGenerator::default(),
             model: "haiku".to_owned(),
             extra_args: vec!["--strict-mcp-config".to_owned()],
             max_diff_bytes: 16 * 1024,
@@ -126,6 +150,15 @@ impl Default for CommitMessageConfig {
 }
 
 impl CommitMessageConfig {
+    pub fn generator(&self) -> CommitGenerator {
+        self.generator
+    }
+
+    /// Whether the summary line comes from the model rather than the filename fallback.
+    pub fn uses_model(&self) -> bool {
+        self.generator == CommitGenerator::Claude
+    }
+
     pub fn model(&self) -> &str {
         &self.model
     }
@@ -159,6 +192,7 @@ impl CommitMessageConfig {
         instructions: &str,
     ) -> Self {
         Self {
+            generator: CommitGenerator::Claude,
             model: model.to_owned(),
             extra_args: extra_args.iter().map(|s| (*s).to_owned()).collect(),
             max_diff_bytes,
@@ -299,6 +333,7 @@ impl PluginConfig {
             "editor": self.editor,
             "keybindings": keybindings,
             "commit_message": {
+                "generator": self.commit_message.generator.as_str(),
                 "model": self.commit_message.model,
                 "extra_args": self.commit_message.extra_args,
                 "max_diff_bytes": self.commit_message.max_diff_bytes,
@@ -501,6 +536,22 @@ fn apply_commit_message_table(
             &format!("commit_message.{key}"),
             &COMMIT_MESSAGE_KEYS.join(", "),
         ));
+    }
+    if let Some(value) = table.get("generator") {
+        let expected = "one of claude, none";
+        let generator = string_value(path, "commit_message.generator", value, expected)?;
+        config.generator = match generator {
+            "claude" => CommitGenerator::Claude,
+            "none" => CommitGenerator::None,
+            other => {
+                return Err(PluginConfigError::new(
+                    path,
+                    format!(
+                        "invalid value for `commit_message.generator`: {other:?}; expected {expected}"
+                    ),
+                ));
+            }
+        };
     }
     if let Some(value) = table.get("model") {
         let model = string_value(path, "commit_message.model", value, "a non-empty model name")?;
@@ -989,6 +1040,9 @@ mod tests {
             ("gitlab_host = \"gitlab.com\"\n", "`gitlab_host`"),
             ("gitlab_host = \"github.com\"\n", "`gitlab_host`"),
             ("gitlab_host = \"https://git.corp.example\"\n", "`gitlab_host`"),
+            ("[commit_message]\ngenerator = \"gpt\"\n", "`commit_message.generator`"),
+            ("[commit_message]\ngenerator = 7\n", "`commit_message.generator`"),
+            ("[commit_message]\ngenerator = \"\"\n", "`commit_message.generator`"),
             ("[commit_message]\nmodel = \"\"\n", "`commit_message.model`"),
             ("[commit_message]\nmodel = 7\n", "`commit_message.model`"),
             ("[commit_message]\nextra_args = \"x\"\n", "`commit_message.extra_args`"),
@@ -1054,6 +1108,7 @@ mod tests {
             dir.path().join("config.toml"),
             concat!(
                 "[commit_message]\n",
+                "generator = \"claude\"\n",
                 "model = \"sonnet\"\n",
                 "extra_args = []\n",
                 "max_diff_bytes = 4096\n",
@@ -1064,12 +1119,29 @@ mod tests {
         .unwrap();
         let config = super::plugin_config_in(dir.path()).unwrap();
         let commit_message = config.commit_message();
+        assert_eq!(commit_message.generator(), super::CommitGenerator::Claude);
+        assert!(commit_message.uses_model());
         assert_eq!(commit_message.model(), "sonnet");
         assert!(commit_message.extra_args().is_empty());
         assert_eq!(commit_message.max_diff_bytes(), 4096);
         assert_eq!(commit_message.timeout(), std::time::Duration::from_secs(30));
         assert_eq!(commit_message.instructions(), "be terse");
+        assert_eq!(config.to_json()["commit_message"]["generator"], "claude");
         assert_eq!(config.to_json()["commit_message"]["model"], "sonnet");
+    }
+
+    #[test]
+    fn an_unset_generator_is_the_filename_fallback_and_claude_is_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = super::plugin_config_in(dir.path()).unwrap();
+        assert_eq!(config.commit_message().generator(), super::CommitGenerator::None);
+        assert!(!config.commit_message().uses_model());
+        assert_eq!(config.to_json()["commit_message"]["generator"], "none");
+
+        std::fs::write(dir.path().join("config.toml"), "[commit_message]\ngenerator = \"none\"\n")
+            .unwrap();
+        let config = super::plugin_config_in(dir.path()).unwrap();
+        assert_eq!(config.commit_message().generator(), super::CommitGenerator::None);
     }
 
     #[test]

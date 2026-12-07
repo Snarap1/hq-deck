@@ -988,7 +988,8 @@ pub struct App {
     /// (plan M6 step 6).
     pub gitops_dispatch: Option<crate::git::ops::Op>,
     /// Whether a commit-message generation is in flight — paints the message box's placeholder
-    /// while the (up to `timeout_secs`, default 60s) background call runs.
+    /// while the (up to `timeout_secs`, default 60s) background call runs. Only a model call
+    /// sets it: the filename summary lands within a frame or two.
     pub scm_suggesting: bool,
     /// The search overlay's state while `mode == Mode::Search`, `None` otherwise.
     pub search: Option<SearchOverlay>,
@@ -1050,8 +1051,12 @@ struct PaintedLink {
 
 #[derive(Debug)]
 enum PluginConfigState {
-    Ready(crate::config::PluginConfig),
-    Blocked { error: String },
+    /// Boxed: the validated snapshot carries the whole `[commit_message]` section, which would
+    /// otherwise weigh on every `App` move while the blocked state holds one string.
+    Ready(Box<crate::config::PluginConfig>),
+    Blocked {
+        error: String,
+    },
 }
 
 impl App {
@@ -1165,7 +1170,7 @@ impl App {
             palette: theme.palette,
             theme_name: theme.name,
             cli_theme_name: None,
-            config: PluginConfigState::Ready(crate::config::PluginConfig::default()),
+            config: PluginConfigState::Ready(Box::default()),
             requested_theme_name: None,
             cache: DiffCache::new(),
             markdown_cache: std::cell::RefCell::new(crate::markdown::RenderCache::default()),
@@ -1209,7 +1214,7 @@ impl App {
         let previous_position =
             self.plugin_config().map(crate::config::PluginConfig::navigator_position);
         let next_position = config.navigator_position();
-        self.config = PluginConfigState::Ready(config);
+        self.config = PluginConfigState::Ready(Box::new(config));
         if previous_position != Some(next_position) {
             self.cancel_divider_drag();
             self.navigator_position = next_position;

@@ -4,12 +4,14 @@
 //! returned channel from its tick.
 //!
 //! The model, extra args, diff cap, timeout, and prompt are read from [`CommitMessageConfig`].
+//! With `[commit_message].generator = "none"` the CLI is not asked at all: the filename summary
+//! alone stands in, from file names only, so the box fills in a frame or two.
 //!
 //! With a branch template configured, the line produced (the model's or the fallback's) is
 //! only the summary: the template around it comes from the branch name, never from the model.
 
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
@@ -27,14 +29,23 @@ pub fn spawn(repo: PathBuf, config: CommitMessageConfig) -> Receiver<String> {
         // commit will land on. Only a configured template needs it.
         let branch =
             config.branch_template().and_then(|_| crate::git::current_branch(&repo).ok().flatten());
-        let prompt = prompt(&config, branch.as_deref());
-        let summary = match crate::git::porcelain::diff_for_message(&repo) {
-            Ok((diff, files)) => generate(&diff, &files, &config, &prompt),
-            Err(_) => fallback(&[]),
+        let summary = if config.uses_model() {
+            let prompt = prompt(&config, branch.as_deref());
+            match crate::git::porcelain::diff_for_message(&repo) {
+                Ok((diff, files)) => generate(&diff, &files, &config, &prompt),
+                Err(_) => fallback(&[]),
+            }
+        } else {
+            summarize_files(&repo)
         };
         let _ = tx.send(compose(summary, branch.as_deref(), &config));
     });
     rx
+}
+
+/// The filename summary on its own, for a generator that never asks the model.
+fn summarize_files(repo: &Path) -> String {
+    fallback(&crate::git::porcelain::files_for_message(repo).unwrap_or_default())
 }
 
 /// Appended to the instructions when the template that will wrap the reply renders `{type}`.
@@ -286,6 +297,71 @@ template = "{type}({scope|lower}): {ticket} {summary}"
             fallback(&["src/app.rs".into(), "b".into(), "c".into()]),
             "Update app.rs and 2 more"
         );
+    }
+
+    /// A real repo on `branch` with `files` staged, so the message diff and its names resolve
+    /// through the same git calls the app makes.
+    fn staged_repo(files: &[&str], branch: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q", "-b", branch]);
+        for file in files {
+            let path = dir.path().join(file);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&path, "x\n").unwrap();
+        }
+        let mut add = vec!["add", "--"];
+        add.extend(files.iter().copied());
+        git(&add);
+        dir
+    }
+
+    fn config_from(dir: &tempfile::TempDir) -> CommitMessageConfig {
+        crate::config::plugin_config_in(dir.path()).unwrap().commit_message().clone()
+    }
+
+    // TPL-NO-AI: a generator with no model never asks `claude`; the filename summary lands
+    // inside the branch template, and only the names are read (no patch).
+    #[test]
+    fn a_generator_without_a_model_fills_the_branch_template_from_the_file_names() {
+        let repo = staged_repo(&["src/app.rs"], "IDC-7-upload");
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            concat!(
+                "[commit_message]\n",
+                "generator = \"none\"\n",
+                "branch_pattern = '(?P<ticket>IDC-\\d+)-(?P<scope>.+)'\n",
+                "template = \"{ticket}({scope|lower}): {summary}\"\n",
+            ),
+        )
+        .unwrap();
+        let message = spawn(repo.path().to_path_buf(), config_from(&dir))
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the filename summary arrives");
+        assert_eq!(message, "IDC-7(upload): Update app.rs");
+    }
+
+    #[test]
+    fn a_generator_without_a_model_still_names_the_files_with_no_template() {
+        let repo = staged_repo(&["a.rs", "b/c.rs"], "main");
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), "[commit_message]\ngenerator = \"none\"\n")
+            .unwrap();
+        let message = spawn(repo.path().to_path_buf(), config_from(&dir))
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the filename summary arrives");
+        assert_eq!(message, "Update a.rs and 1 more");
     }
 
     #[test]

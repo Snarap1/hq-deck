@@ -898,9 +898,11 @@ fn event_loop(
                 app.scm_suggest_pending = false;
                 match config::commit_message_config(&plugin_config, &app.repo) {
                     Ok(commit_config) => {
+                        // Only a model call takes long enough to need the placeholder; the
+                        // filename summary lands within a frame or two.
+                        app.scm_suggesting = commit_config.uses_model();
                         suggest_rx =
                             Some(crate::commit_msg::spawn(app.repo.clone(), commit_config));
-                        app.scm_suggesting = true;
                     }
                     Err(error) => app.scm.flash = Some(format!("commit message config: {error}")),
                 }
