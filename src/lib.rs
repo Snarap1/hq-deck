@@ -30,6 +30,7 @@ pub mod keymap;
 pub mod log;
 pub mod icons;
 pub mod markdown;
+pub mod mermaid;
 pub mod model;
 pub mod proc;
 pub mod scm_panel;

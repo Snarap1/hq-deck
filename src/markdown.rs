@@ -2,7 +2,8 @@
 //!
 //! Parses with `pulldown-cmark` and emits theme-styled,
 //! pre-wrapped `ratatui` lines. Fenced code goes through the shared [`Highlighter`], so
-//! code in a comment matches the diff panes.
+//! code in a comment matches the diff panes - except a `mermaid` fence, which renders
+//! the diagram itself ([`crate::mermaid`]).
 
 use std::ops::Range;
 
@@ -585,12 +586,31 @@ impl Renderer<'_> {
     }
 
     /// Close a code block: highlight it whole through the shared highlighter, then emit
-    /// each line indented, char-wrapped to the pane.
+    /// each line indented, char-wrapped to the pane. A `mermaid` fence draws the rendered
+    /// diagram instead, one row per line in a single calm tint; a source the renderer
+    /// refuses falls through to the plain code block below.
     fn end_code(&mut self) {
         let Some(CodeBlock { lang, content, fenced }) = self.code.take() else {
             return;
         };
         self.blank_before_block();
+        if fenced && lang.as_deref().is_some_and(|l| l.eq_ignore_ascii_case("mermaid")) {
+            // The width the diagram must fit: the pane minus the prefix, item marker,
+            // and indent `emit_fragments` will wrap around.
+            let (_, cont) = self.prefix(self.marker.as_deref());
+            let budget = self.budget(cont.width() + CODE_INDENT.width());
+            if let Some(diagram) = crate::mermaid::render(&content, budget) {
+                // Diagram rows have no line-for-line source of their own: every one
+                // counts at the block's first content line, like the fence's anchor.
+                self.block_src += 1;
+                let style = Style::default().fg(self.p.blue);
+                for line in diagram {
+                    self.emit_fragments(vec![(sanitize(&line), style)], CODE_INDENT);
+                }
+                self.needs_blank = true;
+                return;
+            }
+        }
         let content = content.replace('\t', "    ");
         let highlighted = self.hl.highlight(&content, lang.as_deref());
         // Code maps line-accurately: a fence line precedes fenced content in the source.
@@ -1321,6 +1341,50 @@ mod tests {
         let mut expect = sorted.clone();
         expect.sort_unstable();
         assert_eq!(sorted, expect, "source lines are non-decreasing, so lookups can bisect");
+    }
+
+    #[test]
+    fn a_mermaid_fence_renders_the_diagram_not_the_source() {
+        let (hl, p) = setup();
+        let md = "```mermaid\nflowchart TD\n    a[Alpha] --> b[Beta]\n```\n";
+        let t = texts(&render_lines(md, 80, &hl, &p));
+        assert!(t.iter().any(|l| l.contains('┌')), "a frame glyph shows up: {t:?}");
+        assert!(!t.iter().any(|l| l.contains("flowchart")), "the raw source never leaks: {t:?}");
+    }
+
+    #[test]
+    fn a_mermaid_fence_is_case_insensitive_and_tinted() {
+        let (hl, p) = setup();
+        let md = "```MERMAID\nflowchart TD\n    a[Alpha] --> b[Beta]\n```\n";
+        let lines = render_lines(md, 80, &hl, &p);
+        let frame = lines.iter().find(|l| text_of(l).contains('┌')).unwrap();
+        let glyph = frame.spans.iter().find(|s| s.content.contains('┌')).unwrap();
+        assert_eq!(glyph.style.fg, Some(p.blue), "the diagram draws in one tint");
+    }
+
+    #[test]
+    fn a_refused_mermaid_fence_falls_back_to_its_source() {
+        let (hl, p) = setup();
+        let md = "```mermaid\nnot a mermaid diagram\n```\n";
+        let t = texts(&render_lines(md, 80, &hl, &p));
+        assert!(t.iter().any(|l| l.contains("not a mermaid diagram")), "plain code: {t:?}");
+    }
+
+    #[test]
+    fn a_mermaid_diagram_maps_to_its_blocks_first_content_line() {
+        let (hl, p) = setup();
+        // Source lines: 1 para, 2 blank, 3 fence, 4 diagram source start, ..., 7 fence.
+        let md = "intro\n\n```mermaid\nflowchart TD\n    a[Alpha] --> b[Beta]\n```\n";
+        let r = render(md, 80, &hl, &p);
+        for (line, m) in r.lines.iter().zip(&r.meta) {
+            if text_of(line).contains('┌') {
+                assert_eq!(m.source_line, 4, "every row counts at the diagram's first line");
+            }
+        }
+        let sorted = r.meta.iter().map(|m| m.source_line).collect::<Vec<_>>();
+        let mut expect = sorted.clone();
+        expect.sort_unstable();
+        assert_eq!(sorted, expect, "source lines stay non-decreasing, so lookups can bisect");
     }
 
     #[test]

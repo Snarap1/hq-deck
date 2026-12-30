@@ -15,6 +15,9 @@ anyhow = "1"
 base64 = "0.22"
 dirs = "6"
 fff-search = "0.10.0"
+# Mermaid fences in markdown render to terminal text. Default features off: we take the
+# diagram parsers and the ASCII/Unicode target only, no SVG renderers or fonts.
+merman = { version = "0.14", default-features = false, features = ["all-diagrams", "ascii"] }
 pulldown-cmark = { version = "0.13.4", default-features = false }
 regex = "1"
 ratatui = "0.30"
